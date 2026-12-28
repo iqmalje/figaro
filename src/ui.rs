@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use glaze_hud::BridgeEvent;
-use glaze_hud::icons::{self, Icons};
+use glimmer::BridgeEvent;
+use glimmer::icons::{self, Icons};
 use rune::{
     Align, AppHandle, AppSpec, Color, Cx, DisplayTarget, El, Key, KeyEvent, OverlayPlacement,
     Pixels, ScreenEdge, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text_input,
@@ -152,7 +152,7 @@ pub struct Glint {
     /// The window's native handle, 0 until it exists.
     pub native: Rc<Cell<u64>>,
     /// Sends GlazeWM commands.
-    pub glazewm: Option<Rc<glaze_hud::Core>>,
+    pub glazewm: Option<Rc<glimmer::Core>>,
     /// A command for a window, sent once GlazeWM has it focused.
     waiting: Option<(u64, String, Instant)>,
     /// Where the clipboard history goes to be saved.
@@ -385,6 +385,29 @@ impl Glint {
             Err(e) => format!("Not saved: {e}"),
         });
         self.load_shortcuts();
+    }
+
+    /// Has `command` answer from now on, or Claude without one.
+    fn use_agent(&mut self, command: Option<&str>) {
+        let Some(file) = &self.shortcuts_file else {
+            return;
+        };
+        let saved = shortcuts::set_agent(file, command);
+        self.load_shortcuts();
+        self.notice = Some(match saved {
+            Ok(()) => format!(
+                "{} answers from now on",
+                self.sources.shortcuts.agent_name()
+            ),
+            Err(e) => format!("Not saved: {e:#}"),
+        });
+        self.search();
+    }
+
+    /// Shows how to get started, the first time the launcher runs.
+    pub fn welcome(&mut self, tx: &mut Tx) {
+        self.go(Mode::Setup, tx);
+        self.open();
     }
 
     /// The look to draw.
@@ -628,7 +651,7 @@ impl Glint {
             .any(|w| w.handle == handle && w.has_focus)
     }
 
-    /// Asks Claude, in the conversation that's open or a new one.
+    /// Asks the user's agent, in the conversation that's open or a new one.
     fn ask(&mut self, question: &str, tx: &mut Tx) {
         let goes_on = self.mode == Mode::Chat
             && self
@@ -637,6 +660,8 @@ impl Glint {
                 .is_some_and(|chat| chat.turns.last().is_none_or(|t| t.error.is_none()));
         if !goes_on {
             self.go(Mode::Chat, tx);
+            let agent = self.sources.shortcuts.agent.as_ref();
+            let command = agent.map(|a| a.command.clone());
             let (job, Some(app)) = (self.job, self.window.clone()) else {
                 return;
             };
@@ -647,7 +672,7 @@ impl Glint {
                     }
                 });
             };
-            match Chat::start(&files::home(), chat::STYLE, tell) {
+            match Chat::start(&files::home(), chat::STYLE, command.as_deref(), tell) {
                 Ok(chat) => self.chat = Some(chat),
                 Err(e) => return self.problem = Some(format!("{e:#}")),
             }
@@ -660,7 +685,7 @@ impl Glint {
         self.reveal_end(tx);
     }
 
-    /// Takes news from Claude.
+    /// Takes news from the agent.
     fn hear(&mut self, news: News, tx: &mut Tx) {
         let Some(chat) = &mut self.chat else { return };
         let was_busy = chat.is_busy();
@@ -743,7 +768,7 @@ impl Glint {
                     }
                     return rows;
                 }
-                if chat::is_signed_out(error) {
+                if self.chat.as_ref().is_some_and(|c| c.needs_sign_in(error)) {
                     let sub = "In your browser, then this is asked again";
                     let sign_in = plain("Sign in to Claude", sub, glyph::LOCK, Action::SignIn);
                     rows.push(sign_in);
@@ -760,12 +785,10 @@ impl Glint {
             "https://claude.ai/new?q={}",
             actions::encode(&turn.question)
         );
-        rows.push(plain(
-            "Ask in your browser",
-            "",
-            glyph::WEB,
-            Action::Web(page),
-        ));
+        if self.sources.shortcuts.agent.is_none() {
+            let ask = Action::Web(page);
+            rows.push(plain("Ask in your browser", "", glyph::WEB, ask));
+        }
         rows
     }
 
@@ -891,6 +914,11 @@ impl Glint {
         self.picked = 0;
         match self.mode {
             Mode::Customize => self.load_library(),
+            Mode::Setup => {
+                self.sources.has_claude = chat::is_installed();
+                self.sources.has_codex = agent::is_on_path("codex");
+                self.sources.has_autostart = actions::has_autostart();
+            }
             Mode::Programs => self.sources.programs = processes::list(),
             Mode::Uninstall => self.wait_for("Listing apps…", winget::installed, |s, found| {
                 s.sources.packages = found;
@@ -1136,6 +1164,18 @@ impl Glint {
                 self.save_habits();
                 return self.search();
             }
+            Action::UseAgent(command) => {
+                self.surface(true, tx);
+                return self.use_agent(command.as_deref());
+            }
+            Action::Autostart(is_on) => {
+                let work = move || Ok(actions::set_autostart(is_on));
+                self.wait_for("One moment…", work, |s, result| {
+                    s.sources.has_autostart = actions::has_autostart();
+                    s.notice = result.err().map(|e| format!("{e:#}"));
+                });
+                return;
+            }
             Action::TeachAgents => {
                 self.notice = Some(match agent::install_skill(&files::home()) {
                     Ok(names) => format!("Done for {}", names.join(", ")),
@@ -1305,11 +1345,7 @@ pub fn app_spec() -> AppSpec<Glint> {
             ("search", |s| scene(s, Mode::Root, "cl")),
             ("date", |s| scene(s, Mode::Root, "10 days ago")),
             ("files", |s| {
-                scene(
-                    s,
-                    Mode::Files(files::home().join(r"Documents\glaze-hud")),
-                    "",
-                )
+                scene(s, Mode::Files(files::home().join(r"Documents\glimmer")), "")
             }),
             ("windows", |s| scene(s, Mode::Windows, "")),
             ("emoji", |s| scene(s, Mode::Emoji, "fire")),
@@ -1328,6 +1364,12 @@ pub fn app_spec() -> AppSpec<Glint> {
                 s.fill("");
             }),
             ("customize", |s| scene(s, Mode::Customize, "")),
+            ("setup", |s| {
+                s.sources.has_claude = chat::is_installed();
+                s.sources.has_codex = agent::is_on_path("codex");
+                s.sources.has_autostart = actions::has_autostart();
+                scene(s, Mode::Setup, "");
+            }),
             ("clipboard", |s| {
                 for text in [
                     "Meeting moved to 3 pm",
@@ -1349,7 +1391,7 @@ pub fn app_spec() -> AppSpec<Glint> {
 fn scene(s: &mut Glint, mode: Mode, query: &str) {
     crate::apps::init_com();
     let (send, events) = std::sync::mpsc::channel();
-    let bridge = glaze_hud::start(glaze_hud::bridge::url_from_env(), move |event| {
+    let bridge = glimmer::start(glimmer::bridge::url_from_env(), move |event| {
         drop(send.send(event))
     });
     if let Ok(event) = events.recv_timeout(Duration::from_secs(2)) {
@@ -1490,7 +1532,12 @@ fn list(s: &Glint, st: &Style) -> El {
         );
     }
     if let Some(chat) = &s.chat {
-        list = list.child(conversation(&chat.turns, s.sign_in.is_some(), st));
+        list = list.child(conversation(
+            &chat.turns,
+            s.sign_in.is_some(),
+            |error| chat.needs_sign_in(error),
+            st,
+        ));
     }
     let mut index = 0;
     for section in &s.sections {
@@ -1538,8 +1585,14 @@ fn list(s: &Glint, st: &Style) -> El {
     list
 }
 
-/// Questions to Claude and the answers so far.
-fn conversation(turns: &[Turn], is_signing_in: bool, st: &Style) -> El {
+/// Questions to the agent and the answers so far. `needs_sign_in` is whether an error can be
+/// solved by signing in to Claude.
+fn conversation(
+    turns: &[Turn],
+    is_signing_in: bool,
+    needs_sign_in: impl Fn(&str) -> bool,
+    st: &Style,
+) -> El {
     let mut all = col().key("chat").w_full().px(12.0).py(8.0).gap(10.0);
     for turn in turns {
         all = all.child(
@@ -1557,7 +1610,7 @@ fn conversation(turns: &[Turn], is_signing_in: bool, st: &Style) -> El {
         if is_signing_in && turn.error.is_some() {
             let text = "Waiting for you to sign in, in your browser…";
             all = all.child(st.label(text, 13.0, 400.0, st.dim));
-        } else if turn.error.as_deref().is_some_and(chat::is_signed_out) {
+        } else if turn.error.as_deref().is_some_and(&needs_sign_in) {
             let text = "You're signed out of Claude. Press Enter to sign in.";
             all = all.child(st.label(text, 13.0, 400.0, st.ink));
         } else if let Some(error) = &turn.error {
@@ -2025,6 +2078,7 @@ mod tests {
                     col().w_full().child(conversation(
                         turns,
                         false,
+                        |_| false,
                         &Style::new(&Look::default(), 0, &[], 1.0, true),
                     ))
                 },
@@ -2115,6 +2169,37 @@ mod tests {
         press(&mut rt, Key::Enter, false);
         assert_eq!(rt.state.mode, Mode::Root);
         assert_eq!(rt.state.row(), Some(&usual));
+    }
+
+    #[test]
+    fn setup_links_any_agent_and_goes_back_to_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = launcher();
+        rt.state.shortcuts_file = Some(dir.path().join("glint.toml"));
+        rt.state.load_shortcuts();
+        rt.update(|s, tx| s.go(Mode::Setup, tx));
+        // Whatever this PC has.
+        rt.state.sources.has_claude = true;
+        rt.state.sources.has_codex = false;
+        rt.state.search();
+        let tag = |s: &Glint, title: &str| {
+            let mut rows = s.sections.iter().flat_map(|x| &x.rows);
+            rows.find(|r| r.title == title).unwrap().tag.clone()
+        };
+        assert_eq!(tag(&rt.state, "Claude Code"), "In use");
+        assert_eq!(tag(&rt.state, "Codex"), "Not installed");
+
+        type_text(&mut rt, "another");
+        press(&mut rt, Key::Enter, false);
+        type_text(&mut rt, "pi --print");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.mode, Mode::Setup);
+        rt.update(|s, tx| s.go(Mode::Root, tx));
+        type_text(&mut rt, "why");
+        assert_eq!(rt.state.row().unwrap().title, "Ask Pi");
+
+        rt.update(|s, tx| s.run(Action::UseAgent(None), tx));
+        assert_eq!(rt.state.row().unwrap().title, "Ask Claude");
     }
 
     #[test]

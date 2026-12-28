@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 /// The file's first contents.
@@ -37,10 +37,10 @@ open = "https://www.google.com/maps/search/{query}"
 # name = "Email sign-off"
 # text = "Best regards"
 
-# Who designs looks under "Customize Glint". Claude does unless this is set. The command gets
-# the request on its input and prints its answer.
+# Who answers questions and designs looks. Claude does unless this is set. The command gets the
+# question on its input and prints its answer. "Set up Glint" fills this in.
 # [agent]
-# command = "codex exec --skip-git-repo-check -"
+# command = "codex exec --skip-git-repo-check --sandbox read-only -"
 "#;
 
 /// A place to open, or to search.
@@ -103,6 +103,26 @@ pub struct Shortcuts {
 }
 
 impl Shortcuts {
+    /// What the agent in use is called.
+    pub fn agent_name(&self) -> String {
+        let Some(agent) = &self.agent else {
+            return "Claude".into();
+        };
+        // The program's name, without its folder and ending.
+        let command = agent.command.trim();
+        let program = match command.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => command.split_whitespace().next(),
+        };
+        let stem = Path::new(program.unwrap_or_default()).file_stem();
+        let name = stem.unwrap_or_default().to_string_lossy();
+        let mut letters = name.chars();
+        letters
+            .next()
+            .map(|first| first.to_uppercase().chain(letters).collect())
+            .unwrap_or_default()
+    }
+
     /// Whether `query`, in lowercase, is an alias for `name`. The latest one for a key counts.
     pub fn is_alias(&self, query: &str, name: &str) -> bool {
         let alias = self
@@ -138,6 +158,38 @@ pub fn add(file: &Path, table: &str, fields: [(&str, &str); 2]) -> Result<()> {
     let mut file = OpenOptions::new().append(true).create(true).open(file)?;
     file.write_all(entry.as_bytes())?;
     Ok(())
+}
+
+/// Makes `command` the agent, or Claude without one, and leaves the rest of the file as it is.
+pub fn set_agent(file: &Path, command: Option<&str>) -> Result<()> {
+    let old = fs::read_to_string(file).context("couldn't read it")?;
+    let agent = command.map(|command| Agent {
+        command: command.into(),
+    });
+    let wanted = Shortcuts {
+        agent,
+        ..parse(&old)?
+    };
+    let mut is_inside = false;
+    let mut text = String::new();
+    for line in old.split_inclusive('\n') {
+        let start = line.trim_start();
+        if start.starts_with('[') {
+            is_inside = start.trim_end() == "[agent]";
+        }
+        let is_old = is_inside && (start.starts_with("[agent]") || start.starts_with("command"));
+        if !is_old {
+            text.push_str(line);
+        }
+    }
+    if let Some(command) = command {
+        let command = toml::Value::String(command.into());
+        text = format!("{}\n\n[agent]\ncommand = {command}\n", text.trim_end());
+    }
+    // It may be written in a way this doesn't know. Better to say so than to break it.
+    let is_right = parse(&text).is_ok_and(|now| now == wanted);
+    ensure!(is_right, "change [agent] in glint.toml yourself");
+    fs::write(file, text).context("couldn't write it")
 }
 
 /// The text of one `[[table]]`.
@@ -180,5 +232,30 @@ mod tests {
         let error = parse("[[alias]]\nkey = \"z\"\nname = Zen\n").unwrap_err();
         assert!(error.to_string().starts_with("line 3"), "{error}");
         assert!(parse("[[snipet]]\nname = \"a\"").is_err());
+    }
+    #[test]
+    fn an_agent_is_linked_and_unlinked_without_touching_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("glint.toml");
+        let before = load(&file).unwrap();
+        assert_eq!(before.agent_name(), "Claude");
+        for command in ["codex exec -", r#""C:\my tools\pi.cmd" --ask 'it'"#] {
+            set_agent(&file, Some(command)).unwrap();
+            assert_eq!(load(&file).unwrap().agent.unwrap().command, command);
+        }
+        add(&file, "alias", [("key", "z"), ("name", "Zen")]).unwrap();
+        assert_eq!(load(&file).unwrap().agent_name(), "Pi");
+        set_agent(&file, None).unwrap();
+        let after = load(&file).unwrap();
+        assert_eq!((after.agent, after.aliases.len()), (None, 1));
+        assert_eq!(after.links, before.links);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with(STARTER.trim_end()), "{text}");
+
+        // Written another way: left alone.
+        let odd = "agent = { command = 'x' }\n";
+        fs::write(&file, odd).unwrap();
+        assert!(set_agent(&file, None).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), odd);
     }
 }

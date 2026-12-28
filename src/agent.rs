@@ -7,7 +7,9 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::mpsc::channel;
+use std::thread;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
@@ -125,8 +127,13 @@ pub fn block<'a>(text: &'a str, language: &str) -> Option<&'a str> {
 /// Asks Claude, without tools.
 fn ask_claude(question: &str) -> Result<String> {
     let (send, news) = channel();
-    let tell = move |news| drop(send.send(news));
-    let mut chat = Chat::start(&crate::files::home(), "You design themes.", tell)?;
+    let send = Mutex::new(send);
+    let tell = move |news| {
+        if let Ok(send) = send.lock() {
+            let _ = send.send(news);
+        }
+    };
+    let mut chat = Chat::start(&crate::files::home(), "You design themes.", None, tell)?;
     chat.ask(question);
     while chat.is_busy() {
         chat.hear(news.recv().context("Claude Code stopped")?);
@@ -141,8 +148,21 @@ fn ask_claude(question: &str) -> Result<String> {
     }
 }
 
+/// How Codex takes a question and only answers it.
+pub const CODEX: &str = "codex exec --skip-git-repo-check --sandbox read-only -";
+
+/// Whether a program with this name can be run from anywhere.
+pub fn is_on_path(name: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|folder| {
+        ["exe", "cmd"]
+            .iter()
+            .any(|ending| folder.join(format!("{name}.{ending}")).is_file())
+    })
+}
+
 /// Runs the user's own agent, giving it `question`.
-fn run(command: &str, question: &str, folder: &Path) -> Result<String> {
+pub fn run(command: &str, question: &str, folder: &Path) -> Result<String> {
     fs::create_dir_all(folder)?;
     // shortcut: an agent that never answers is waited for until Glint quits, add a time limit if that comes up.
     let mut child = Command::new("cmd")
@@ -151,20 +171,23 @@ fn run(command: &str, question: &str, folder: &Path) -> Result<String> {
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(NO_WINDOW)
         .spawn()?;
-    // Dropping it ends the input. An agent that doesn't read it all still gets to answer.
+    // On its own thread, as an agent may print before it has read everything. Dropping it ends the
+    // input. An agent that doesn't read it all still gets to answer.
     if let Some(mut input) = child.stdin.take() {
-        let _ = input.write_all(question.as_bytes());
+        let question = question.to_string();
+        thread::spawn(move || input.write_all(question.as_bytes()));
     }
     let output = child.wait_with_output()?;
     let answer = String::from_utf8_lossy(&output.stdout).into_owned();
-    ensure!(
-        !answer.trim().is_empty(),
-        "\"{command}\" gave no answer ({})",
-        output.status
-    );
+    if answer.trim().is_empty() {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let last = errors.lines().rfind(|line| !line.trim().is_empty());
+        let why = last.map_or_else(|| output.status.to_string(), |line| line.trim().into());
+        bail!("\"{command}\" gave no answer: {why}");
+    }
     Ok(answer)
 }
 
@@ -230,14 +253,16 @@ mod tests {
         assert!(error.to_string().contains("no answer"), "{error}");
     }
 
-    /// Asks the signed-in Claude for real. Keeps what it made in `GLINT_DESIGN`, a folder.
+    /// Asks the signed-in Claude, or `GLINT_AGENT`, for real. Keeps what it made in `GLINT_DESIGN`, a
+    /// folder.
     #[test]
-    #[ignore = "uses the user's Claude account"]
-    fn claude_designs_an_animated_background() {
+    #[ignore = "uses the user's own agent"]
+    fn a_real_agent_designs_an_animated_background() {
         let folder = std::path::PathBuf::from(std::env::var_os("GLINT_DESIGN").unwrap());
         let request = "slow koi pond at night with glowing lily pads, fully animated";
+        let agent = std::env::var("GLINT_AGENT").ok();
         let started = std::time::Instant::now();
-        let look = design(request, &Look::default(), None, &folder).unwrap();
+        let look = design(request, &Look::default(), agent.as_deref(), &folder).unwrap();
         println!("{:?}: {look:?}", started.elapsed());
         assert_eq!(look.scene, Scene::Custom);
         fs::write(folder.join("made.toml"), look.write().unwrap()).unwrap();

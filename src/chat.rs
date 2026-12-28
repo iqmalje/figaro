@@ -1,9 +1,10 @@
-//! Questions to Claude, answered by the Claude Code installed on this PC with the user's own plan.
+//! Questions to the user's agent: Claude Code, with their own plan, or any command they chose.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 
 use anyhow::{Context, Result};
@@ -39,15 +40,49 @@ pub enum News {
 
 /// A conversation. Nothing of it is saved, and dropping it ends it.
 pub struct Chat {
-    child: Child,
-    input: ChildStdin,
+    agent: Agent,
     pub turns: Vec<Turn>,
 }
 
+/// Who answers.
+enum Agent {
+    /// Claude Code, which keeps running and remembers the conversation.
+    Claude { child: Child, input: ChildStdin },
+    /// A command, run anew with the whole conversation for each question.
+    Command {
+        command: String,
+        style: String,
+        folder: PathBuf,
+        tell: Arc<dyn Fn(News) + Send + Sync>,
+    },
+}
+
 impl Chat {
-    /// Starts Claude in `folder`, without tools or the user's settings. `style` is how to answer,
+    /// Starts a conversation in `folder`, with `command` or else Claude. `style` is how to answer,
     /// and `tell` gets the answers.
-    pub fn start(folder: &Path, style: &str, tell: impl Fn(News) + Send + 'static) -> Result<Self> {
+    pub fn start(
+        folder: &Path,
+        style: &str,
+        command: Option<&str>,
+        tell: impl Fn(News) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let agent = match command {
+            Some(command) => Agent::Command {
+                command: command.into(),
+                style: style.into(),
+                folder: folder.into(),
+                tell: Arc::new(tell),
+            },
+            None => Self::claude(folder, style, tell)?,
+        };
+        Ok(Self {
+            agent,
+            turns: Vec::new(),
+        })
+    }
+
+    /// Starts Claude, without tools or the user's settings.
+    fn claude(folder: &Path, style: &str, tell: impl Fn(News) + Send + 'static) -> Result<Agent> {
         let mut child = Command::new(program())
             .args(["-p", "--safe-mode", "--no-session-persistence", "--verbose"])
             .args(["--tools", "", "--model", MODEL, "--system-prompt", style])
@@ -76,26 +111,44 @@ impl Chat {
             }
             tell(News::Failed("Claude Code stopped".into()));
         });
-        Ok(Self {
-            child,
-            input,
-            turns: Vec::new(),
-        })
+        Ok(Agent::Claude { child, input })
     }
 
     /// Asks the next question.
     pub fn ask(&mut self, question: &str) {
-        let message = json!({
-            "type": "user",
-            "message": { "role": "user", "content": question },
-        });
-        let sent = writeln!(self.input, "{message}").and_then(|()| self.input.flush());
         self.turns.push(Turn {
             question: question.into(),
             ..Default::default()
         });
-        if sent.is_err() {
-            self.hear(News::Failed("Claude Code stopped".into()));
+        match &mut self.agent {
+            Agent::Claude { input, .. } => {
+                let message = json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": question },
+                });
+                if writeln!(input, "{message}")
+                    .and_then(|()| input.flush())
+                    .is_err()
+                {
+                    self.hear(News::Failed("Claude Code stopped".into()));
+                }
+            }
+            Agent::Command {
+                command,
+                style,
+                folder,
+                tell,
+            } => {
+                let text = transcript(style, &self.turns);
+                let (command, folder, tell) = (command.clone(), folder.clone(), tell.clone());
+                thread::spawn(move || match crate::agent::run(&command, &text, &folder) {
+                    Ok(answer) => {
+                        tell(News::Text(answer.trim().into()));
+                        tell(News::Done);
+                    }
+                    Err(e) => tell(News::Failed(format!("{e:#}"))),
+                });
+            }
         }
     }
 
@@ -112,6 +165,11 @@ impl Chat {
         turn.is_done = true;
     }
 
+    /// Whether signing in to Claude would get past `error`.
+    pub fn needs_sign_in(&self, error: &str) -> bool {
+        matches!(self.agent, Agent::Claude { .. }) && is_signed_out(error)
+    }
+
     /// Whether an answer is still coming.
     pub fn is_busy(&self) -> bool {
         self.turns.last().is_some_and(|t| !t.is_done)
@@ -120,15 +178,39 @@ impl Chat {
 
 impl Drop for Chat {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Agent::Claude { child, .. } = &mut self.agent {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
+
+/// The conversation so far, for an agent that hasn't seen it.
+fn transcript(style: &str, turns: &[Turn]) -> String {
+    let mut text = format!("{style} Answer the last question. Change no files.\n");
+    for turn in turns {
+        text += &format!("\n## Question\n\n{}\n", turn.question);
+        if turn.is_done && turn.error.is_none() {
+            text += &format!("\n## Your answer\n\n{}\n", turn.answer);
+        }
+    }
+    text
 }
 
 /// Where Claude Code is: its own installer's place, or else anywhere on the path.
 fn program() -> PathBuf {
-    let own = crate::files::home().join(r".local\bin\claude.exe");
+    let own = own_claude();
     if own.is_file() { own } else { "claude".into() }
+}
+
+/// Where Claude Code's installer puts it.
+fn own_claude() -> PathBuf {
+    crate::files::home().join(r".local\bin\claude.exe")
+}
+
+/// Whether Claude Code is on this PC.
+pub fn is_installed() -> bool {
+    own_claude().is_file() || crate::agent::is_on_path("claude")
 }
 
 /// Claude Code signing in: it opens the user's browser and waits for them to approve. Dropping
@@ -238,5 +320,44 @@ mod tests {
         let line = "If the browser didn't open, visit: https://claude.com/a?b=c&d=e";
         assert_eq!(page(line), Some("https://claude.com/a?b=c&d=e"));
         assert_eq!(page("Opening browser to sign in…"), None);
+    }
+    #[test]
+    fn any_command_answers_with_the_conversation_so_far() {
+        let (send, news) = std::sync::mpsc::channel();
+        let send = std::sync::Mutex::new(send);
+        let tell = move |news| send.lock().unwrap().send(news).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // Prints what it's asked.
+        let mut chat = Chat::start(dir.path(), "Be brief.", Some("findstr ."), tell).unwrap();
+        for question in ["first?", "second?"] {
+            chat.ask(question);
+            while chat.is_busy() {
+                chat.hear(news.recv().unwrap());
+            }
+        }
+        let answer = &chat.turns[1].answer;
+        assert!(answer.starts_with("Be brief.") && answer.ends_with("second?"));
+        assert!(answer.contains("first?"), "{answer}");
+        assert!(!chat.needs_sign_in("please log in"), "that's Claude's");
+    }
+    /// Asks the signed-in Codex for real.
+    #[test]
+    #[ignore = "uses the user's Codex account"]
+    fn codex_answers_and_follows_up() {
+        let (send, news) = std::sync::mpsc::channel();
+        let send = std::sync::Mutex::new(send);
+        let tell = move |news| send.lock().unwrap().send(news).unwrap();
+        let folder = crate::files::home();
+        let mut chat = Chat::start(&folder, STYLE, Some(crate::agent::CODEX), tell).unwrap();
+        for question in ["Capital of Malaysia?", "And of its southern neighbour?"] {
+            let started = std::time::Instant::now();
+            chat.ask(question);
+            while chat.is_busy() {
+                chat.hear(news.recv().unwrap());
+            }
+            println!("{:?}: {:?}", started.elapsed(), chat.turns.last());
+        }
+        assert!(chat.turns[0].answer.contains("Kuala Lumpur"));
+        assert!(chat.turns[1].answer.contains("Singapore"));
     }
 }

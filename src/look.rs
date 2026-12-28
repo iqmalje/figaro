@@ -113,7 +113,7 @@ named!(
 
 const STEPS: &[u8] = &[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 const CORNERS: &[u8] = &[0, 4, 9, 14, 18, 24];
-/// Any clearer, and a white window behind the panel makes text unreadable. 93 is glaze-hud's.
+/// Any clearer, and a white window behind the panel makes text unreadable. 93 is Glimmer's.
 const OPACITIES: &[u8] = &[70, 75, 80, 85, 90, 93, 100];
 
 /// Every choice.
@@ -159,7 +159,7 @@ pub struct Library {
 }
 
 impl Default for Look {
-    /// glaze-hud's look.
+    /// Glimmer's look.
     fn default() -> Self {
         Self {
             name: "Glint".into(),

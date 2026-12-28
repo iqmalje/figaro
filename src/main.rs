@@ -1,4 +1,4 @@
-//! Glint: a fast launcher for Windows, companion to glaze-hud.
+//! Glint: a fast launcher for Windows, companion to Glimmer.
 //!
 //! It starts hidden and stays loaded, so the hotkey only has to show a window.
 
@@ -37,7 +37,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
 use clipboard::Clip;
-use glaze_hud::rules::RulesFile;
+use glimmer::rules::RulesFile;
 use rune::raw_window_handle::RawWindowHandle;
 use rune::{AppHandle, WindowOptions, WindowsWindowOptions};
 use ui::Glint;
@@ -115,14 +115,19 @@ fn main() -> anyhow::Result<()> {
         })?;
 
     let news = handle.clone();
-    let glazewm = glaze_hud::start(glaze_hud::bridge::url_from_env(), move |event| {
+    let glazewm = glimmer::start(glimmer::bridge::url_from_env(), move |event| {
         news.update(move |s: &mut Glint, _| s.apply(event));
     })?;
 
     let glazewm = Rc::new(glazewm);
     let commands = glazewm.clone();
+    // Its first look at the shortcuts makes the file.
+    let is_new = !is_snapshot && !shortcuts_file().exists();
     app.init(move || {
         let mut glint = Glint::default();
+        if is_new {
+            handle.update(Glint::welcome);
+        }
         glint.window = Some(handle);
         glint.refresh = Some(refresh);
         glint.native = native;
@@ -193,7 +198,7 @@ fn check(file: &std::path::Path) -> anyhow::Result<Glint> {
     Ok(glint)
 }
 
-/// Glint's folder, beside GlazeWM's and glaze-hud's.
+/// Glint's folder, beside GlazeWM's and Glimmer's.
 fn folder() -> PathBuf {
     files::home().join(r".glzr\glint")
 }

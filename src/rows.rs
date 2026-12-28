@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
-use glaze_hud::snapshot::{Snapshot, Window, Workspace};
+use glimmer::snapshot::{Snapshot, Window, Workspace};
 
 use crate::actions::{Action, encode};
 use crate::apps::App;
@@ -104,6 +104,8 @@ pub enum Mode {
     Customize,
     /// What one thing about the look can be.
     Choose(Setting),
+    /// Getting started, shown by itself the first time.
+    Setup,
 }
 
 /// What typed text is for.
@@ -119,6 +121,8 @@ pub enum Prompt {
     Look,
     /// What a new look should be like.
     Design,
+    /// The command that runs the user's agent.
+    Agent,
 }
 
 impl Mode {
@@ -145,7 +149,9 @@ impl Mode {
             Self::Confirm(..) => "Are you sure?",
             Self::Prompt(Prompt::Look) => "Save this look",
             Self::Prompt(Prompt::Design) => "Describe a look",
-            Self::Chat => "Claude",
+            Self::Prompt(Prompt::Agent) => "Another agent",
+            Self::Chat => "Ask",
+            Self::Setup => "Set up",
             Self::Customize => "Customize",
             Self::Choose(setting) => setting.name(),
         };
@@ -173,7 +179,8 @@ impl Mode {
             Self::Prompt(Prompt::Snippet(_)) => "Name to find it by",
             Self::Prompt(Prompt::Look) => "Name to find it by",
             Self::Prompt(Prompt::Design) => "Such as rain on a neon city at night",
-            Self::Chat => "Ask Claude",
+            Self::Prompt(Prompt::Agent) => "Command that reads a question and prints its answer",
+            Self::Chat => "Ask anything",
             Self::Choose(Setting::Background | Setting::Accent) => {
                 "Type to filter, or a color such as #ff8800"
             }
@@ -269,6 +276,11 @@ pub struct Sources {
     pub has_older_look: bool,
     /// Saved looks and custom backgrounds, while the look is customized.
     pub library: Library,
+    /// Whether Claude Code and Codex are on this PC, during setup.
+    pub has_claude: bool,
+    pub has_codex: bool,
+    /// Whether the launcher starts at sign-in, during setup.
+    pub has_autostart: bool,
 }
 
 impl Sources {
@@ -304,6 +316,7 @@ impl Sources {
                 ],
             )],
             Mode::Customize => self.customize(&lower),
+            Mode::Setup => self.setup(&lower),
             Mode::Choose(setting) => vec![section("", self.choices(*setting, query))],
             // Its rows depend on the conversation, which the UI has.
             Mode::Chat => Vec::new(),
@@ -315,7 +328,7 @@ impl Sources {
                         .map(|a| self.app(a))
                         .collect(),
                 ),
-                section("Commands", commands().into_iter().take(4).collect()),
+                section("Commands", self.commands().into_iter().take(4).collect()),
             ],
             Mode::Root if query.starts_with('>') => {
                 let command = query[1..].trim();
@@ -332,7 +345,7 @@ impl Sources {
             Mode::Root => match answer {
                 Some(answer) => vec![
                     section("Copy as", answer.copies.iter().map(copy).collect()),
-                    section("Or", ask(query)),
+                    section("Or", self.ask(query)),
                 ],
                 None => self.everything(query, &lower),
             },
@@ -365,7 +378,7 @@ impl Sources {
                 .map(|f| file(f, true))
                 .collect(),
         ));
-        found.push(section(&format!("Use “{query}” with"), ask(query)));
+        found.push(section(&format!("Use “{query}” with"), self.ask(query)));
         if let Some(row) = self.learned(query, lower) {
             let id = row.id();
             for section in &mut found {
@@ -408,7 +421,7 @@ impl Sources {
                     }
                     // These take the query itself, so only for the very same one.
                     "ask" if fit == Fit::Same => {
-                        ask(query).into_iter().find(|r| r.title == name)?
+                        self.ask(query).into_iter().find(|r| r.title == name)?
                     }
                     _ => return None,
                 };
@@ -416,6 +429,93 @@ impl Sources {
                     fit != Fit::Beyond || loose(lower, &row.title.to_lowercase()).is_some();
                 is_meant.then_some(row)
             })
+    }
+
+    /// Getting started: who answers, and how the launcher behaves.
+    fn setup(&self, query: &str) -> Vec<Section> {
+        let command = self.shortcuts.agent.as_ref().map(|a| a.command.as_str());
+        let state = |is_used, is_there| match (is_used, is_there) {
+            (true, _) => "In use",
+            (_, true) => "",
+            _ => "Not installed",
+        };
+        // One that's missing leads to where it's from.
+        let agent = |name, sub, is_there, page: &str, wanted: Option<&str>| Row {
+            tag: state(command == wanted && is_there, is_there).into(),
+            ..plain(
+                name,
+                sub,
+                glyph::CHAT,
+                match is_there {
+                    true => Action::UseAgent(wanted.map(String::from)),
+                    false => Action::Web(page.into()),
+                },
+            )
+        };
+        let is_other = command.is_some_and(|c| c != crate::agent::CODEX);
+        let agents = vec![
+            agent(
+                "Claude Code",
+                "With your own Claude plan",
+                self.has_claude,
+                "https://claude.com/claude-code",
+                None,
+            ),
+            agent(
+                "Codex",
+                "With your own ChatGPT plan",
+                self.has_codex,
+                "https://developers.openai.com/codex/cli",
+                Some(crate::agent::CODEX),
+            ),
+            Row {
+                tag: match is_other {
+                    true => format!("{}, in use", self.shortcuts.agent_name()),
+                    false => String::new(),
+                },
+                ..plain(
+                    "Another agent…",
+                    "Any command that answers questions",
+                    glyph::TERMINAL,
+                    Action::Show(Mode::Prompt(Prompt::Agent)),
+                )
+            },
+            teach(),
+        ];
+        let launcher = vec![
+            Row {
+                tag: if self.has_autostart { "On" } else { "Off" }.into(),
+                ..plain(
+                    "Start at sign-in",
+                    "",
+                    glyph::POWER,
+                    Action::Autostart(!self.has_autostart),
+                )
+            },
+            plain(
+                "Choose a look",
+                "Themes, or describe your own",
+                glyph::COLOR,
+                Action::Show(Mode::Customize),
+            ),
+            plain(
+                "Start using Glint",
+                "Alt Shift Space opens it from anywhere",
+                glyph::SEARCH,
+                Action::Show(Mode::Root),
+            ),
+        ];
+        let matching = |rows: Vec<Row>| {
+            let is_hit = |r: &Row| r.title.to_lowercase().contains(query);
+            rows.into_iter().filter(is_hit).collect()
+        };
+        vec![
+            section(
+                "Who answers your questions and designs looks",
+                matching(agents),
+            ),
+            section("This launcher", matching(launcher)),
+        ]
     }
 
     /// How well `query` matches an app or command's `name`, by `matcher`. An alias beats
@@ -429,7 +529,7 @@ impl Sources {
 
     /// Every command, quicklink and settings page.
     fn commands(&self) -> Vec<Row> {
-        let mut all = commands();
+        let mut all = commands(&self.shortcuts.agent_name());
         all.extend(self.shortcuts.links.iter().map(link));
         all.extend(settings::PAGES.iter().map(|(name, page)| {
             let page = Action::Web(format!("ms-settings:{page}"));
@@ -446,6 +546,11 @@ impl Sources {
         let all = self.commands();
         let hits = best(&all, MAX_HITS, |r| self.rate(query, &r.title, matcher));
         hits.into_iter().cloned().collect()
+    }
+
+    /// Ways to send `query` elsewhere.
+    fn ask(&self, query: &str) -> Vec<Row> {
+        ask(query, &self.shortcuts.agent_name())
     }
 
     /// The quicklink that `query` starts with the key of, searching for the rest.
@@ -666,7 +771,7 @@ impl Sources {
             _ => {}
         }
         let is_app = matches!(row.icon, Icon::App(_));
-        if is_app || commands().iter().any(|c| c.title == row.title) {
+        if is_app || self.commands().iter().any(|c| c.title == row.title) {
             let alias = Action::Show(Mode::Prompt(Prompt::Alias(row.title.clone())));
             menu.push(plain("Set alias…", "", glyph::RENAME, alias));
         }
@@ -682,10 +787,7 @@ impl Sources {
 
     /// Everything about the look, and ways to get another.
     fn customize(&self, query: &str) -> Vec<Section> {
-        let agent = match &self.shortcuts.agent {
-            Some(agent) => agent.command.split(' ').next().unwrap_or_default(),
-            None => "Claude",
-        };
+        let agent = self.shortcuts.agent_name();
         let mut looks = vec![
             plain(
                 "Describe a look…",
@@ -755,12 +857,7 @@ impl Sources {
                 copy,
             ));
         }
-        keep.push(plain(
-            "Teach my agents to customize Glint",
-            "Adds a skill to Claude Code, Codex and others on this PC",
-            glyph::DOWNLOAD,
-            Action::TeachAgents,
-        ));
+        keep.push(teach());
         let sections = [
             ("New look", looks),
             ("This look", settings.collect()),
@@ -995,7 +1092,7 @@ pub fn plain(title: &str, sub: &str, icon: char, action: Action) -> Row {
 }
 
 /// The built-in commands. The first four show before anything is typed.
-fn commands() -> Vec<Row> {
+fn commands(agent: &str) -> Vec<Row> {
     vec![
         plain(
             "Browse files",
@@ -1022,7 +1119,7 @@ fn commands() -> Vec<Row> {
             Action::Screenshot,
         ),
         plain(
-            "Ask Claude",
+            &format!("Ask {agent}"),
             "Answers here",
             glyph::CHAT,
             Action::Show(Mode::Chat),
@@ -1032,6 +1129,12 @@ fn commands() -> Vec<Row> {
             "Themes, animated backgrounds, colors, fonts",
             glyph::COLOR,
             Action::Show(Mode::Customize),
+        ),
+        plain(
+            "Set up Glint",
+            "Link your AI agent, start at sign-in",
+            glyph::SETTINGS,
+            Action::Show(Mode::Setup),
         ),
         plain(
             "Snippets",
@@ -1222,6 +1325,16 @@ fn prompted(prompt: &Prompt, text: &str) -> Vec<Row> {
             let title = format!("Save as “{text}”");
             plain(&title, "", glyph::PIN, Action::SaveLook(text.into()))
         }
+        Prompt::Agent => {
+            let title = format!("Use “{text}”");
+            let sub = "It runs with your permissions";
+            plain(
+                &title,
+                sub,
+                glyph::TERMINAL,
+                Action::UseAgent(Some(text.into())),
+            )
+        }
         Prompt::Design => {
             let title = format!("Design “{text}”");
             plain(
@@ -1235,12 +1348,22 @@ fn prompted(prompt: &Prompt, text: &str) -> Vec<Row> {
     vec![row]
 }
 
+/// Teaches agents to customize the launcher.
+fn teach() -> Row {
+    plain(
+        "Teach my agents to customize Glint",
+        "Adds a skill to Claude Code, Codex and others on this PC",
+        glyph::DOWNLOAD,
+        Action::TeachAgents,
+    )
+}
+
 /// Ways to send `query` elsewhere.
-fn ask(query: &str) -> Vec<Row> {
+fn ask(query: &str, agent: &str) -> Vec<Row> {
     let q = encode(query);
     vec![
         plain(
-            "Ask Claude",
+            &format!("Ask {agent}"),
             "Answers here",
             glyph::CHAT,
             Action::Ask(query.into()),
@@ -1329,7 +1452,7 @@ pub fn crumb(folder: &Path) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use glaze_hud::fake_glazewm::{monitor, window, workspace};
+    use glimmer::fake_glazewm::{monitor, window, workspace};
 
     /// Zen open on `Main`, Terminal open on `Dev-stuffs`, Claude and Clipchamp installed.
     pub fn sources() -> Sources {
@@ -1360,8 +1483,8 @@ pub mod tests {
         Sources {
             apps: ["Zen", "Terminal", "Claude", "Clipchamp"].map(app).into(),
             files: vec![
-                entry(r"Documents\glaze-hud\CLAUDE.md", false),
-                entry(r"Documents\glaze-hud", true),
+                entry(r"Documents\glimmer\CLAUDE.md", false),
+                entry(r"Documents\glimmer", true),
             ],
             snapshot: Some(Snapshot::from_monitors(&monitors.into(), false)),
             ..Default::default()
@@ -1683,8 +1806,8 @@ pub mod tests {
     fn crumbs_are_short() {
         let home = crate::files::home();
         assert_eq!(
-            crumb(&home.join(r"Documents\glaze-hud")),
-            "Documents › glaze-hud"
+            crumb(&home.join(r"Documents\glimmer")),
+            "Documents › glimmer"
         );
         assert_eq!(crumb(&home.join(r"a\b\c\d")), "… › b › c › d");
         assert_eq!(crumb(Path::new(r"D:\Games")), "D: › Games");

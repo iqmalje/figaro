@@ -1,4 +1,4 @@
-//! The look turned into colours, type and shapes. The default is glaze-hud's: the same panel,
+//! The look turned into colours, type and shapes. The default is Glimmer's: the same panel,
 //! glass box and type. Its `workspace_style` module is private, so the values are repeated here.
 
 use rune::color::{srgb_decode, srgb_encode};
@@ -25,7 +25,7 @@ pub fn rgb(hex: u32) -> Color {
     Color { r, g, b, a: 1.0 }
 }
 
-/// The accent Windows uses, or glaze-hud's fallback blue.
+/// The accent Windows uses, or Glimmer's fallback blue.
 pub fn accent() -> u32 {
     let color = UISettings::new().and_then(|s| s.GetColorValue(UIColorType::Accent));
     color.map_or(0x60aaff, |c| u32::from_be_bytes([0, c.R, c.G, c.B]))
@@ -193,7 +193,7 @@ impl Style {
             selection: look.selection,
             motion: match look.motion {
                 Motion::None => None,
-                // Quicker than glaze-hud's, which moves far less often.
+                // Quicker than Glimmer's, which moves far less often.
                 Motion::Snappy => Some(Spring::new(0.11, 0.0)),
                 Motion::Smooth => Some(Spring::new(0.28, 0.0)),
                 Motion::Bouncy => Some(Spring::new(0.32, 0.35)),

@@ -3,15 +3,15 @@ name = "glint"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "A fast launcher for Windows, companion to glaze-hud."
+description = "A fast launcher for Windows, companion to Glimmer."
 publish = false
 
 [dependencies]
-# Same rev as glaze-hud, so both share one UI toolkit.
+# Same rev as Glimmer, so both share one UI toolkit.
 rune = { git = "https://github.com/anomalyco/rune", rev = "86df731b7171f52c9918f288784dda6ed0327289", features = ["windows-system-material"] }
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "86df731b7171f52c9918f288784dda6ed0327289" }
 # GlazeWM connection, workspace snapshots and icon tiles.
-glaze-hud = { git = "file:///C:/Users/iqmal/Documents/glaze-hud", rev = "787c042da7e05f4b9ecf16f0911771708c998f1c" }
+glimmer = { git = "file:///C:/Users/iqmal/Documents/glimmer", rev = "271ba8fc96b5b8002798101590ce2da1277b75b0" }
 anyhow = "1"
 # Encodes commands for PowerShell. Rune builds this, `serde`, `serde_json` and `toml` already.
 base64 = "0.22"

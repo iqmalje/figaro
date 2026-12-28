@@ -4,8 +4,8 @@
 
 **A launcher for Windows that opens instantly, learns what you mean, and wears whatever you dream up.**
 
-One hotkey for your apps, files, windows, clipboard, sums and Claude.<br>
-Written in Rust, drawn on the GPU, made to sit beside [GlazeWM](https://github.com/glzr-io/glazewm).
+One hotkey for your apps, files, windows, clipboard, sums and AI agent.<br>
+Written in Rust, drawn on the GPU.
 
 ![Rust](https://img.shields.io/badge/Rust-2024-f74c00?logo=rust&logoColor=white)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
@@ -24,13 +24,28 @@ Written in Rust, drawn on the GPU, made to sit beside [GlazeWM](https://github.c
 | `100 usd in myr` | Today's rate |
 | `gh rune` | A GitHub search, from your own quicklinks |
 | `> npm run dev` | It runs in a terminal |
-| anything else | Ask Claude right there, or search the web |
+| anything else | Ask your AI agent right there, or search the web |
 
 **Also in the box:** encrypted clipboard history with images · folder browsing with previews ·
 window and workspace switching · snippets · emoji · screen color picker · screenshots · `winget`
 install and uninstall · Windows settings pages · a stop button for programs that hang
 
 Press <kbd>Ctrl</kbd> <kbd>K</kbd> on any result for more: rename, move, pin, copy the path, set an alias.
+
+## 🔌 Bring your own agent
+
+The first time it runs, Glint opens its setup. **Set up Glint** brings that back any time.
+
+<div align="center">
+<img src="assets/setup.webp" width="640" alt="Glint's setup, with Claude Code, Codex or another agent to pick">
+</div>
+
+- **Claude Code** or **Codex:** pick one that's installed. It uses your own plan, with no API key.
+  Signed out of Claude? Glint opens your browser to sign in, then asks your question again.
+- **Another agent:** any command that reads a question and prints its answer.
+
+Your agent answers questions in the launcher and designs its looks. The choice is kept in
+`~/.glzr/glint/glint.toml`, beside your quicklinks and snippets.
 
 ## 🧠 It learns you
 
@@ -64,13 +79,6 @@ Or press **Surprise me**, or have it match your wallpaper.
 
 That sentence became the pond on the left in about a minute. Claude wrote the shader. The rainy
 city on the right was made by an agent, too.
-
-Prefer another agent? Name its command in `~/.glzr/glint/glint.toml`:
-
-```toml
-[agent]
-command = "codex exec --skip-git-repo-check -"
-```
 
 **Teach my agents to customize Glint** installs a skill, so you can ask from your coding agent
 instead.
@@ -112,18 +120,27 @@ glint.exe look preview my-look.toml picture.png
 | <kbd>Ctrl</kbd> <kbd>,</kbd> | Customize |
 | <kbd>Esc</kbd> | Back |
 
+## Better with GlazeWM, and Glimmer
+
+Neither is needed. Glint is a whole launcher without them.
+
+- **[GlazeWM](https://github.com/glzr-io/glazewm)** adds your workspaces: switch between them, move
+  windows, and see which app is where.
+- **Glimmer** is Glint's sibling, a workspace display and tray icon for GlazeWM. Same look, separate
+  app.
+
 ## Build it
 
 > [!NOTE]
-> Glint shares code with `glaze-hud`, which isn't published yet. `Cargo.toml` points at a local
-> copy of it, so for now Glint only builds on a PC that has one.
+> Glint is built with some of Glimmer's code, which isn't published yet. `Cargo.toml` points at a
+> local copy, so for now Glint only builds on a PC that has one.
 
 ```powershell
 cargo build --release
 ```
 
-Copy `target\release\glint.exe` to `~\.glzr\glint\`, then run `.\autostart.ps1` once to start it
-at sign-in. Everything Glint remembers lives in that folder.
+Put `target\release\glint.exe` in `~\.glzr\glint\`, where everything Glint remembers lives, and run
+it. Setup takes it from there, including starting at sign-in.
 
 <div align="center">
 <br>

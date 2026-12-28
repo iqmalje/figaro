@@ -1188,9 +1188,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "glaze-hud"
+name = "glimmer"
 version = "0.1.0"
-source = "git+file:///C:/Users/iqmal/Documents/glaze-hud?rev=787c042da7e05f4b9ecf16f0911771708c998f1c#787c042da7e05f4b9ecf16f0911771708c998f1c"
+source = "git+file:///C:/Users/iqmal/Documents/glimmer?rev=271ba8fc96b5b8002798101590ce2da1277b75b0#271ba8fc96b5b8002798101590ce2da1277b75b0"
 dependencies = [
  "anyhow",
  "rune",
@@ -1215,7 +1215,7 @@ dependencies = [
  "arboard",
  "base64",
  "emojis",
- "glaze-hud",
+ "glimmer",
  "image",
  "jiff",
  "rune",

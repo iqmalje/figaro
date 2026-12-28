@@ -1,5 +1,6 @@
 //! What picking a row does.
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -8,13 +9,14 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation,
-    IFileOperation, IShellItem, SHCreateItemFromParsingName, SHEmptyRecycleBinW, ShellExecuteW,
+    FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Startup,
+    FileOperation, IFileOperation, IShellItem, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
+    SHEmptyRecycleBinW, SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
@@ -25,6 +27,7 @@ use windows::core::{HSTRING, PCWSTR};
 use crate::clipboard::Content;
 use crate::look::Look;
 use crate::rows::Mode;
+use crate::winget::NO_WINDOW;
 
 /// What a row does when picked.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +97,10 @@ pub enum Action {
     UndoLook,
     /// Stops putting this first, by `Row::id`.
     Unlearn(String),
+    /// Has this command answer and design from now on, or else Claude.
+    UseAgent(Option<String>),
+    /// Starts the launcher at sign-in, or stops that.
+    Autostart(bool),
     /// Teaches the user's agents to customize the launcher.
     TeachAgents,
     /// Asks Claude, in the launcher.
@@ -148,6 +155,9 @@ impl Action {
             Self::Surprise => "Go",
             Self::UndoLook => "Undo",
             Self::TeachAgents => "Teach",
+            Self::UseAgent(_) => "Use this",
+            Self::Autostart(true) => "Turn on",
+            Self::Autostart(false) => "Turn off",
             Self::Unlearn(_) => "Stop putting this first",
             Self::Ask(_) => "Ask",
             Self::SignIn => "Open browser",
@@ -191,6 +201,48 @@ pub fn terminal(command: &str, folder: &Path) {
     };
     let folder = Some(folder.to_path_buf());
     shell("powershell.exe".into(), args, folder, SW_SHOWNORMAL);
+}
+
+/// The shortcut that starts the launcher at sign-in.
+fn startup_link() -> Result<PathBuf> {
+    // SAFETY: no preconditions. Windows allocates the path, freed below.
+    let folder = unsafe { SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, None) }?;
+    // SAFETY: a path from Windows ends in a zero, and this is its last use.
+    let path = unsafe {
+        let path = folder.to_string();
+        CoTaskMemFree(Some(folder.as_ptr().cast()));
+        path?
+    };
+    Ok(Path::new(&path).join("Glint.lnk"))
+}
+
+/// Whether the launcher starts at sign-in.
+pub fn has_autostart() -> bool {
+    startup_link().is_ok_and(|link| link.is_file())
+}
+
+/// Starts the launcher at sign-in from where it is now, or stops that.
+pub fn set_autostart(is_on: bool) -> Result<()> {
+    let link = startup_link()?;
+    if !is_on {
+        return std::fs::remove_file(link).context("couldn't remove its shortcut");
+    }
+    let exe = std::env::current_exe()?;
+    let script = "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:GLINT_LINK); \
+        $link.TargetPath = $env:GLINT_EXE; \
+        $link.WorkingDirectory = Split-Path $env:GLINT_EXE; \
+        $link.Save()";
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("GLINT_LINK", &link)
+        .env("GLINT_EXE", exe)
+        .creation_flags(NO_WINDOW)
+        .status()?;
+    ensure!(
+        status.success() && link.is_file(),
+        "couldn't add its shortcut"
+    );
+    Ok(())
 }
 
 /// Restarts, shuts down or signs out.
@@ -371,5 +423,15 @@ mod tests {
     #[test]
     fn encodes_queries() {
         assert_eq!(encode("a b&c=é"), "a%20b%26c%3D%C3%A9");
+    }
+    /// Run it with `USERPROFILE` set to a folder that isn't in use.
+    #[test]
+    #[ignore = "changes what starts at sign-in"]
+    fn starting_at_sign_in_turns_on_and_off() {
+        assert!(!has_autostart(), "{:?}", startup_link());
+        set_autostart(true).unwrap();
+        assert!(has_autostart());
+        set_autostart(false).unwrap();
+        assert!(!has_autostart());
     }
 }
