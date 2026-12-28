@@ -1185,12 +1185,13 @@ fn list(s: &Glint, scale: f32) -> El {
             }
             _ => "Nothing matches",
         };
-        list = list.child(row().key("empty").px(10.0).py(16.0).child(label(
-            text,
-            13.0,
-            400.0,
-            rgb(0xc3cddc),
-        )));
+        list = list.child(
+            row()
+                .key("empty")
+                .px(10.0)
+                .py(16.0)
+                .child(label(text, 13.0, 400.0, rgb(0xc3cddc)).w_full().wrap()),
+        );
     }
     list
 }
@@ -1199,9 +1200,13 @@ fn list(s: &Glint, scale: f32) -> El {
 fn conversation(turns: &[Turn], is_signing_in: bool) -> El {
     let mut all = col().key("chat").w_full().px(12.0).py(8.0).gap(10.0);
     for turn in turns {
-        all = all.child(label(&turn.question, 13.0, 600.0, dim()).w_full());
+        all = all.child(label(&turn.question, 13.0, 600.0, dim()).w_full().wrap());
         if !turn.answer.is_empty() {
-            all = all.child(label(turn.answer.trim(), 14.0, 400.0, ink()).w_full());
+            all = all.child(
+                label(turn.answer.trim(), 14.0, 400.0, ink())
+                    .w_full()
+                    .wrap(),
+            );
         }
         if is_signing_in && turn.error.is_some() {
             let text = "Waiting for you to sign in, in your browser…";
@@ -1210,7 +1215,7 @@ fn conversation(turns: &[Turn], is_signing_in: bool) -> El {
             let text = "You're signed out of Claude. Press Enter to sign in.";
             all = all.child(label(text, 13.0, 400.0, ink()));
         } else if let Some(error) = &turn.error {
-            all = all.child(label(error, 13.0, 400.0, rgb(0xffb4a8)).w_full());
+            all = all.child(label(error, 13.0, 400.0, rgb(0xffb4a8)).w_full().wrap());
         } else if !turn.is_done && turn.answer.is_empty() {
             all = all.child(label("Thinking…", 13.0, 400.0, dim()));
         }
@@ -1322,7 +1327,7 @@ fn preview(s: &Glint) -> El {
 
 /// File contents, wrapped to the pane.
 fn mono_text(text: &str) -> El {
-    style::mono(text).w_full()
+    style::mono(text).w_full().wrap()
 }
 
 /// The workspaces, and what the keys do.
@@ -1624,6 +1629,32 @@ mod tests {
         let last = saved.try_iter().last().unwrap();
         assert_eq!(last.len(), 1);
         assert!(last[0].is_pinned);
+    }
+
+    #[test]
+    fn long_answers_wrap_inside_the_panel() {
+        let height = |answer: String| {
+            let turn = Turn {
+                question: "why".into(),
+                answer,
+                is_done: true,
+                ..Default::default()
+            };
+            let env = Env {
+                system_dark: true,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(
+                vec![turn],
+                |turns, _| col().w_full().child(conversation(turns, false)),
+                SIZE,
+                env,
+            );
+            rt.frame(0.0);
+            rt.find("chat-end").unwrap().1
+        };
+        let line = height("word".into());
+        assert!(height("word ".repeat(200)) > line + 100.0);
     }
 
     #[test]
