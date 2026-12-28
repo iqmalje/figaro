@@ -38,7 +38,8 @@ open = "https://www.google.com/maps/search/{query}"
 # text = "Best regards"
 
 # Who answers questions and designs looks. Claude does unless this is set. The command gets the
-# question on its input and prints its answer. "Set up Glint" fills this in.
+# question on its input and prints its answer. An empty one turns off everything that needs AI.
+# "Set up Glint" fills this in.
 # [agent]
 # command = "codex exec --skip-git-repo-check --sandbox read-only -"
 "#;
@@ -103,11 +104,8 @@ pub struct Shortcuts {
 }
 
 impl Shortcuts {
-    /// What the agent in use is called.
-    pub fn agent_name(&self) -> String {
-        let Some(agent) = &self.agent else {
-            return "Claude".into();
-        };
+    /// What the user's own agent is called, or `None` for one that's turned off.
+    fn own_agent_name(agent: &Agent) -> Option<String> {
         // The program's name, without its folder and ending.
         let command = agent.command.trim();
         let program = match command.strip_prefix('"') {
@@ -117,10 +115,17 @@ impl Shortcuts {
         let stem = Path::new(program.unwrap_or_default()).file_stem();
         let name = stem.unwrap_or_default().to_string_lossy();
         let mut letters = name.chars();
-        letters
-            .next()
-            .map(|first| first.to_uppercase().chain(letters).collect())
-            .unwrap_or_default()
+        let first = letters.next()?;
+        Some(first.to_uppercase().chain(letters).collect())
+    }
+
+    /// What the agent in use is called, if there is one. Without a choice it's Claude, if this PC
+    /// `has_claude`.
+    pub fn agent_name(&self, has_claude: bool) -> Option<String> {
+        match &self.agent {
+            Some(agent) => Self::own_agent_name(agent),
+            None => has_claude.then(|| "Claude".into()),
+        }
     }
 
     /// Whether `query`, in lowercase, is an alias for `name`. The latest one for a key counts.
@@ -160,7 +165,7 @@ pub fn add(file: &Path, table: &str, fields: [(&str, &str); 2]) -> Result<()> {
     Ok(())
 }
 
-/// Makes `command` the agent, or Claude without one, and leaves the rest of the file as it is.
+/// Makes `command` the agent, nobody if it's empty, or Claude without one, and leaves the rest of the file as it is.
 pub fn set_agent(file: &Path, command: Option<&str>) -> Result<()> {
     let old = fs::read_to_string(file).context("couldn't read it")?;
     let agent = command.map(|command| Agent {
@@ -238,13 +243,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("glint.toml");
         let before = load(&file).unwrap();
-        assert_eq!(before.agent_name(), "Claude");
+        assert_eq!(before.agent_name(true).as_deref(), Some("Claude"));
+        assert_eq!(before.agent_name(false), None);
+        set_agent(&file, Some("")).unwrap();
+        assert_eq!(load(&file).unwrap().agent_name(true), None, "turned off");
         for command in ["codex exec -", r#""C:\my tools\pi.cmd" --ask 'it'"#] {
             set_agent(&file, Some(command)).unwrap();
             assert_eq!(load(&file).unwrap().agent.unwrap().command, command);
         }
         add(&file, "alias", [("key", "z"), ("name", "Zen")]).unwrap();
-        assert_eq!(load(&file).unwrap().agent_name(), "Pi");
+        assert_eq!(load(&file).unwrap().agent_name(false).unwrap(), "Pi");
         set_agent(&file, None).unwrap();
         let after = load(&file).unwrap();
         assert_eq!((after.agent, after.aliases.len()), (None, 1));

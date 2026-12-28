@@ -242,6 +242,7 @@ impl Glint {
 
     /// Shows the launcher as it is.
     fn open(&mut self) {
+        self.sources.has_claude = chat::is_installed();
         self.shown_at = Some(Instant::now());
         self.behind = clipboard::front();
         self.accent = style::accent();
@@ -395,10 +396,11 @@ impl Glint {
         let saved = shortcuts::set_agent(file, command);
         self.load_shortcuts();
         self.notice = Some(match saved {
-            Ok(()) => format!(
-                "{} answers from now on",
-                self.sources.shortcuts.agent_name()
-            ),
+            Ok(()) => match command {
+                Some("") => "AI is off. Set up Glint turns it on again".into(),
+                Some(_) => "Saved. Your agent answers from now on".into(),
+                None => "Claude answers from now on".into(),
+            },
             Err(e) => format!("Not saved: {e:#}"),
         });
         self.search();
@@ -2200,6 +2202,12 @@ mod tests {
 
         rt.update(|s, tx| s.run(Action::UseAgent(None), tx));
         assert_eq!(rt.state.row().unwrap().title, "Ask Claude");
+        rt.update(|s, tx| s.run(Action::UseAgent(Some(String::new())), tx));
+        assert_eq!(rt.state.row().unwrap().title, "Search the web");
+        rt.update(|s, tx| s.go(Mode::Setup, tx));
+        assert_eq!(tag(&rt.state, "No AI"), "In use");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.mode, Mode::Root, "Enter alone gets through setup");
     }
 
     #[test]

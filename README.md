@@ -4,7 +4,7 @@
 
 **A launcher for Windows that opens instantly, learns what you mean, and wears whatever you dream up.**
 
-One hotkey for your apps, files, windows, clipboard, sums and AI agent.<br>
+One hotkey for your apps, files, windows, clipboard, and sums. AI if you want it.<br>
 Written in Rust, drawn on the GPU.
 
 ![Rust](https://img.shields.io/badge/Rust-2024-f74c00?logo=rust&logoColor=white)
@@ -24,28 +24,13 @@ Written in Rust, drawn on the GPU.
 | `100 usd in myr` | Today's rate |
 | `gh rune` | A GitHub search, from your own quicklinks |
 | `> npm run dev` | It runs in a terminal |
-| anything else | Ask your AI agent right there, or search the web |
+| anything else | Search the web, or ask your AI agent if you linked one |
 
 **Also in the box:** encrypted clipboard history with images · folder browsing with previews ·
 window and workspace switching · snippets · emoji · screen color picker · screenshots · `winget`
 install and uninstall · Windows settings pages · a stop button for programs that hang
 
 Press <kbd>Ctrl</kbd> <kbd>K</kbd> on any result for more: rename, move, pin, copy the path, set an alias.
-
-## 🔌 Bring your own agent
-
-The first time it runs, Glint opens its setup. **Set up Glint** brings that back any time.
-
-<div align="center">
-<img src="assets/setup.webp" width="640" alt="Glint's setup, with Claude Code, Codex or another agent to pick">
-</div>
-
-- **Claude Code** or **Codex:** pick one that's installed. It uses your own plan, with no API key.
-  Signed out of Claude? Glint opens your browser to sign in, then asks your question again.
-- **Another agent:** any command that reads a question and prints its answer.
-
-Your agent answers questions in the launcher and designs its looks. The choice is kept in
-`~/.glzr/glint/glint.toml`, beside your quicklinks and snippets.
 
 ## 🧠 It learns you
 
@@ -68,7 +53,7 @@ It all stays on your PC, encrypted for your Windows account.
 Backgrounds, borders of fire or lightning, fonts, corners, motion, blur: everything can be changed.
 Or press **Surprise me**, or have it match your wallpaper.
 
-### Or just describe it
+### Or just describe it, with an agent
 
 > *slow koi pond at night with glowing lily pads, fully animated*
 
@@ -108,6 +93,26 @@ glint.exe look preview my-look.toml picture.png
 ```
 
 </details>
+
+## 🔌 AI, only if you want it
+
+No AI? No problem. Without an agent, Glint shows nothing that needs one, and everything else works
+the same: search, learning, themes, the lot.
+
+Have one? The first time Glint runs, its setup lets you link it. **Set up Glint** brings that back any
+time.
+
+<div align="center">
+<img src="assets/setup.webp" width="640" alt="Glint's setup: get started, then an optional AI agent">
+</div>
+
+- **Claude Code** or **Codex:** it uses your own plan, with no API key. Signed out of Claude? Glint
+  opens your browser to sign in, then asks your question again.
+- **Another agent:** any command that reads a question and prints its answer.
+- **No AI:** hides all of it, even if you have an agent installed.
+
+A linked agent answers questions in the launcher and designs its looks. The choice is kept in
+`~/.glzr/glint/glint.toml`, beside your quicklinks and snippets.
 
 ## Keys
 

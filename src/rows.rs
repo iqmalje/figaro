@@ -276,8 +276,9 @@ pub struct Sources {
     pub has_older_look: bool,
     /// Saved looks and custom backgrounds, while the look is customized.
     pub library: Library,
-    /// Whether Claude Code and Codex are on this PC, during setup.
+    /// Whether Claude Code is on this PC.
     pub has_claude: bool,
+    /// Whether Codex is, during setup.
     pub has_codex: bool,
     /// Whether the launcher starts at sign-in, during setup.
     pub has_autostart: bool,
@@ -431,7 +432,7 @@ impl Sources {
             })
     }
 
-    /// Getting started: who answers, and how the launcher behaves.
+    /// Getting started: how the launcher behaves, and an agent for who has one.
     fn setup(&self, query: &str) -> Vec<Section> {
         let command = self.shortcuts.agent.as_ref().map(|a| a.command.as_str());
         let state = |is_used, is_there| match (is_used, is_there) {
@@ -452,8 +453,18 @@ impl Sources {
                 },
             )
         };
-        let is_other = command.is_some_and(|c| c != crate::agent::CODEX);
-        let agents = vec![
+        let name = self.agent_name();
+        let is_other = name.is_some() && command.is_some_and(|c| c != crate::agent::CODEX);
+        let mut agents = vec![
+            Row {
+                tag: if name.is_none() { "In use" } else { "" }.into(),
+                ..plain(
+                    "No AI",
+                    "Everything else works the same",
+                    glyph::QUIT,
+                    Action::UseAgent(Some(String::new())),
+                )
+            },
             agent(
                 "Claude Code",
                 "With your own Claude plan",
@@ -470,7 +481,7 @@ impl Sources {
             ),
             Row {
                 tag: match is_other {
-                    true => format!("{}, in use", self.shortcuts.agent_name()),
+                    true => format!("{}, in use", name.as_deref().unwrap_or_default()),
                     false => String::new(),
                 },
                 ..plain(
@@ -480,9 +491,17 @@ impl Sources {
                     Action::Show(Mode::Prompt(Prompt::Agent)),
                 )
             },
-            teach(),
         ];
+        if name.is_some() {
+            agents.push(teach());
+        }
         let launcher = vec![
+            plain(
+                "Start using Glint",
+                "Alt Shift Space opens it from anywhere",
+                glyph::SEARCH,
+                Action::Show(Mode::Root),
+            ),
             Row {
                 tag: if self.has_autostart { "On" } else { "Off" }.into(),
                 ..plain(
@@ -494,15 +513,9 @@ impl Sources {
             },
             plain(
                 "Choose a look",
-                "Themes, or describe your own",
+                "Themes, colors, animated backgrounds",
                 glyph::COLOR,
                 Action::Show(Mode::Customize),
-            ),
-            plain(
-                "Start using Glint",
-                "Alt Shift Space opens it from anywhere",
-                glyph::SEARCH,
-                Action::Show(Mode::Root),
             ),
         ];
         let matching = |rows: Vec<Row>| {
@@ -510,11 +523,8 @@ impl Sources {
             rows.into_iter().filter(is_hit).collect()
         };
         vec![
-            section(
-                "Who answers your questions and designs looks",
-                matching(agents),
-            ),
-            section("This launcher", matching(launcher)),
+            section("Get started", matching(launcher)),
+            section("AI agent, if you have one", matching(agents)),
         ]
     }
 
@@ -529,7 +539,7 @@ impl Sources {
 
     /// Every command, quicklink and settings page.
     fn commands(&self) -> Vec<Row> {
-        let mut all = commands(&self.shortcuts.agent_name());
+        let mut all = commands(self.agent_name().as_deref());
         all.extend(self.shortcuts.links.iter().map(link));
         all.extend(settings::PAGES.iter().map(|(name, page)| {
             let page = Action::Web(format!("ms-settings:{page}"));
@@ -550,7 +560,12 @@ impl Sources {
 
     /// Ways to send `query` elsewhere.
     fn ask(&self, query: &str) -> Vec<Row> {
-        ask(query, &self.shortcuts.agent_name())
+        ask(query, self.agent_name().as_deref())
+    }
+
+    /// What the agent in use is called. Without one, nothing that needs AI is shown.
+    fn agent_name(&self) -> Option<String> {
+        self.shortcuts.agent_name(self.has_claude)
     }
 
     /// The quicklink that `query` starts with the key of, searching for the rest.
@@ -787,14 +802,8 @@ impl Sources {
 
     /// Everything about the look, and ways to get another.
     fn customize(&self, query: &str) -> Vec<Section> {
-        let agent = self.shortcuts.agent_name();
+        let agent = self.agent_name();
         let mut looks = vec![
-            plain(
-                "Describe a look…",
-                &format!("{agent} designs it, with its own animated background if need be"),
-                glyph::CHAT,
-                Action::Show(Mode::Prompt(Prompt::Design)),
-            ),
             plain("Surprise me", "", glyph::EMOJI, Action::Surprise),
             plain(
                 "Match my wallpaper",
@@ -803,6 +812,11 @@ impl Sources {
                 Action::MatchWallpaper,
             ),
         ];
+        if let Some(agent) = &agent {
+            let sub = format!("{agent} designs it, with its own animated background if need be");
+            let design = Action::Show(Mode::Prompt(Prompt::Design));
+            looks.insert(0, plain("Describe a look…", &sub, glyph::CHAT, design));
+        }
         // Copied by a friend, or from another PC.
         if let Some(Content::Text(text)) = self.clips.first().map(|clip| &clip.content)
             && let Ok(look) = Look::parse_shared(text)
@@ -857,7 +871,9 @@ impl Sources {
                 copy,
             ));
         }
-        keep.push(teach());
+        if agent.is_some() {
+            keep.push(teach());
+        }
         let sections = [
             ("New look", looks),
             ("This look", settings.collect()),
@@ -1092,8 +1108,8 @@ pub fn plain(title: &str, sub: &str, icon: char, action: Action) -> Row {
 }
 
 /// The built-in commands. The first four show before anything is typed.
-fn commands(agent: &str) -> Vec<Row> {
-    vec![
+fn commands(agent: Option<&str>) -> Vec<Row> {
+    let mut commands = vec![
         plain(
             "Browse files",
             "Your folders, with previews",
@@ -1119,12 +1135,6 @@ fn commands(agent: &str) -> Vec<Row> {
             Action::Screenshot,
         ),
         plain(
-            &format!("Ask {agent}"),
-            "Answers here",
-            glyph::CHAT,
-            Action::Show(Mode::Chat),
-        ),
-        plain(
             "Customize Glint",
             "Themes, animated backgrounds, colors, fonts",
             glyph::COLOR,
@@ -1132,7 +1142,7 @@ fn commands(agent: &str) -> Vec<Row> {
         ),
         plain(
             "Set up Glint",
-            "Link your AI agent, start at sign-in",
+            "Start at sign-in, your look, an AI agent if you want one",
             glyph::SETTINGS,
             Action::Show(Mode::Setup),
         ),
@@ -1218,7 +1228,13 @@ fn commands(agent: &str) -> Vec<Row> {
             glyph::QUIT,
             Action::Quit,
         ),
-    ]
+    ];
+    if let Some(agent) = agent {
+        let chat = Action::Show(Mode::Chat);
+        let ask = plain(&format!("Ask {agent}"), "Answers here", glyph::CHAT, chat);
+        commands.insert(4, ask);
+    }
+    commands
 }
 
 /// A command about windows.
@@ -1359,22 +1375,19 @@ fn teach() -> Row {
 }
 
 /// Ways to send `query` elsewhere.
-fn ask(query: &str, agent: &str) -> Vec<Row> {
-    let q = encode(query);
-    vec![
+fn ask(query: &str, agent: Option<&str>) -> Vec<Row> {
+    let ask = agent.map(|agent| {
+        let title = format!("Ask {agent}");
         plain(
-            &format!("Ask {agent}"),
+            &title,
             "Answers here",
             glyph::CHAT,
             Action::Ask(query.into()),
-        ),
-        plain(
-            "Search the web",
-            "Google",
-            glyph::WEB,
-            Action::Web(format!("{SEARCH}{q}")),
-        ),
-    ]
+        )
+    });
+    let search = Action::Web(format!("{SEARCH}{}", encode(query)));
+    let search = plain("Search the web", "Google", glyph::WEB, search);
+    ask.into_iter().chain([search]).collect()
 }
 
 /// One way to copy an answer.
@@ -1487,6 +1500,7 @@ pub mod tests {
                 entry(r"Documents\glimmer", true),
             ],
             snapshot: Some(Snapshot::from_monitors(&monitors.into(), false)),
+            has_claude: true,
             ..Default::default()
         }
     }
@@ -1677,6 +1691,38 @@ pub mod tests {
             "Ask Claude",
             "that's something else"
         );
+    }
+
+    #[test]
+    fn nothing_mentions_ai_without_an_agent() {
+        let mut sources = sources();
+        let count = |sources: &Sources| {
+            let all = [
+                (Mode::Root, "cl"),
+                (Mode::Root, "ask"),
+                (Mode::Root, "2+2"),
+                (Mode::Customize, ""),
+            ];
+            let rows = all
+                .iter()
+                .flat_map(|(mode, query)| sources.sections(mode, query, None))
+                .flat_map(|s| s.rows);
+            let words = ["Ask ", "Claude Code", "Describe", "agents"];
+            rows.filter(|r| {
+                words
+                    .iter()
+                    .any(|w| r.title.contains(w) || r.sub.contains(w))
+            })
+            .count()
+        };
+        assert!(count(&sources) >= 5);
+        sources.has_claude = false;
+        assert_eq!(count(&sources), 0, "none installed");
+        sources.has_claude = true;
+        sources.shortcuts.agent = Some(crate::shortcuts::Agent {
+            command: String::new(),
+        });
+        assert_eq!(count(&sources), 0, "turned off");
     }
 
     #[test]
