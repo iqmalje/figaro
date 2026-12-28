@@ -9,7 +9,7 @@ use std::thread;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::winget::{NO_WINDOW, quoted};
+use crate::winget::NO_WINDOW;
 
 /// Quick enough for a launcher.
 const MODEL: &str = "sonnet";
@@ -130,9 +130,61 @@ fn program() -> PathBuf {
     if own.is_file() { own } else { "claude".into() }
 }
 
-/// The command that signs in to Claude Code.
-pub fn sign_in() -> String {
-    format!("& {} auth login", quoted(&program().to_string_lossy()))
+/// Claude Code signing in: it opens the user's browser and waits for them to approve. Dropping
+/// it gives up.
+pub struct SignIn {
+    child: Child,
+    /// Kept open: Claude Code stops when its input ends.
+    _input: ChildStdin,
+    /// The page to approve on, once known, in case the browser didn't open.
+    pub page: Option<String>,
+}
+
+impl SignIn {
+    /// Starts signing in with the user's Claude plan. `tell` gets the page's address, then `None`
+    /// at the end.
+    pub fn start(tell: impl Fn(Option<String>) + Send + 'static) -> Result<Self> {
+        let mut child = Command::new(program())
+            .args(["auth", "login", "--claudeai"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(NO_WINDOW)
+            .spawn()
+            .context("Claude Code isn't installed")?;
+        let input = child.stdin.take().context("no input")?;
+        let output = child.stdout.take().context("no output")?;
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Some(page) = page(&line) {
+                    tell(Some(page.into()));
+                }
+            }
+            tell(None);
+        });
+        Ok(Self {
+            child,
+            _input: input,
+            page: None,
+        })
+    }
+
+    /// Whether it worked, once it has ended.
+    pub fn has_worked(&mut self) -> bool {
+        self.child.wait().is_ok_and(|status| status.success())
+    }
+}
+
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The web address in a line of text.
+fn page(line: &str) -> Option<&str> {
+    line[line.find("https://")?..].split_whitespace().next()
 }
 
 /// Whether an error means that nobody is signed in.
@@ -178,5 +230,12 @@ mod tests {
         };
         assert!(is_signed_out(&why) && !is_signed_out("Overloaded"));
         assert_eq!(parse("not json"), None);
+    }
+
+    #[test]
+    fn finds_the_sign_in_page() {
+        let line = "If the browser didn't open, visit: https://claude.com/a?b=c&d=e";
+        assert_eq!(page(line), Some("https://claude.com/a?b=c&d=e"));
+        assert_eq!(page("Opening browser to sign in…"), None);
     }
 }

@@ -79,6 +79,8 @@ pub enum Action {
     FindInstalled(String),
     /// Asks Claude, in the launcher.
     Ask(String),
+    /// Signs in to Claude, in the browser.
+    SignIn,
     /// Lets the user pick what to capture, onto the clipboard.
     Screenshot,
     /// Lets the user pick a colour from the screen.
@@ -119,6 +121,7 @@ impl Action {
             Self::Stop(..) => "Stop",
             Self::FindPackages(_) | Self::FindInstalled(_) => "Find",
             Self::Ask(_) => "Ask",
+            Self::SignIn => "Open browser",
             Self::Screenshot => "Capture",
             Self::PickColor => "Pick",
             Self::Lock => "Lock",

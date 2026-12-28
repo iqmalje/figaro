@@ -20,7 +20,7 @@ use rune::{
 use crate::actions::{self, Action};
 use crate::apps::App;
 use crate::calc::{self, Answer};
-use crate::chat::{self, Chat, News, Turn};
+use crate::chat::{self, Chat, News, SignIn, Turn};
 use crate::clipboard::{self, Clip, Content};
 use crate::files::{self, Entry, Preview};
 use crate::rows::{Icon, Mode, Prompt, Row, Section, Sources, glyph, plain, section};
@@ -87,6 +87,8 @@ pub struct Glint {
     /// What's under a menu, prompt or question, outermost first.
     under: Vec<Place>,
     chat: Option<Chat>,
+    /// Signing in to Claude, while the user is asked to in their browser.
+    sign_in: Option<SignIn>,
     /// Exchange rates, once there are any.
     pub rates: Option<Rates>,
     app_icons: HashMap<String, Picture>,
@@ -139,6 +141,7 @@ impl Default for Glint {
             notice: None,
             under: Vec::new(),
             chat: None,
+            sign_in: None,
             rates: None,
             app_icons: HashMap::new(),
             window_icons: HashMap::new(),
@@ -438,6 +441,49 @@ impl Glint {
         }
     }
 
+    /// Lets the user sign in to Claude in their browser, then asks their question again.
+    fn sign_in(&mut self) {
+        let (job, Some(app)) = (self.job, self.window.clone()) else {
+            return;
+        };
+        let tell = move |page| {
+            app.update(move |s: &mut Self, tx| {
+                // Leaving the conversation gave up on it.
+                if s.job == job {
+                    s.sign_in_news(page, tx);
+                }
+            });
+        };
+        match SignIn::start(tell) {
+            Ok(sign_in) => self.sign_in = Some(sign_in),
+            Err(e) => self.notice = Some(format!("{e:#}")),
+        }
+        self.picked = 0;
+        self.search();
+    }
+
+    /// Takes the sign-in page's address, or `None` when signing in has ended.
+    fn sign_in_news(&mut self, page: Option<String>, tx: &mut Tx) {
+        if let Some(page) = page {
+            if let Some(sign_in) = &mut self.sign_in {
+                sign_in.page = Some(page);
+            }
+            return self.search();
+        }
+        let has_worked = self.sign_in.take().is_some_and(|mut s| s.has_worked());
+        let last = self.chat.as_ref().and_then(|chat| chat.turns.last());
+        if has_worked && let Some(question) = last.map(|t| t.question.clone()) {
+            self.ask(&question, tx);
+        } else {
+            self.notice = Some("Signing in wasn't finished".into());
+            self.search();
+        }
+        // The browser took the focus, which hid the launcher.
+        if self.shown_at.is_none() {
+            self.open();
+        }
+    }
+
     /// Scrolls to the end of the conversation.
     fn reveal_end(&self, tx: &mut Tx) {
         tx.scroll_into_view("chat-end");
@@ -458,10 +504,19 @@ impl Glint {
         };
         match &turn.error {
             Some(error) => {
+                if let Some(sign_in) = &self.sign_in {
+                    if let Some(page) = &sign_in.page {
+                        let open = Action::Web(page.clone());
+                        rows.push(plain("Open the page again", "", glyph::WEB, open));
+                        let copy = Action::Copy(page.as_str().into());
+                        rows.push(plain("Copy its link", "", glyph::COPY, copy));
+                    }
+                    return rows;
+                }
                 if chat::is_signed_out(error) {
-                    let action = Action::Terminal(chat::sign_in(), files::home());
-                    let sub = "In a terminal, then ask again";
-                    rows.push(plain("Sign in to Claude", sub, glyph::LOCK, action));
+                    let sub = "In your browser, then this is asked again";
+                    let sign_in = plain("Sign in to Claude", sub, glyph::LOCK, Action::SignIn);
+                    rows.push(sign_in);
                 }
                 let again = Action::Ask(turn.question.clone());
                 rows.push(plain("Try again", "", glyph::CHAT, again));
@@ -536,6 +591,7 @@ impl Glint {
         self.sources.packages.clear();
         self.sources.searched.clear();
         self.chat = None;
+        self.sign_in = None;
         self.show(mode, tx);
     }
 
@@ -808,6 +864,8 @@ impl Glint {
                 return self.fill(&name);
             }
             Action::Ask(question) => return self.ask(&question, tx),
+            // Stays until the browser takes over.
+            Action::SignIn => return self.sign_in(),
             // Before hiding: only the window in front may pass the focus on.
             Action::Focus(handle) => actions::focus(handle),
             Action::Launch(id) => actions::launch(&id),
@@ -1090,7 +1148,7 @@ fn list(s: &Glint, scale: f32) -> El {
         );
     }
     if let Some(chat) = &s.chat {
-        list = list.child(conversation(&chat.turns));
+        list = list.child(conversation(&chat.turns, s.sign_in.is_some()));
     }
     let mut index = 0;
     for section in &s.sections {
@@ -1138,14 +1196,20 @@ fn list(s: &Glint, scale: f32) -> El {
 }
 
 /// Questions to Claude and the answers so far.
-fn conversation(turns: &[Turn]) -> El {
+fn conversation(turns: &[Turn], is_signing_in: bool) -> El {
     let mut all = col().key("chat").w_full().px(12.0).py(8.0).gap(10.0);
     for turn in turns {
         all = all.child(label(&turn.question, 13.0, 600.0, dim()).w_full());
         if !turn.answer.is_empty() {
             all = all.child(label(turn.answer.trim(), 14.0, 400.0, ink()).w_full());
         }
-        if let Some(error) = &turn.error {
+        if is_signing_in && turn.error.is_some() {
+            let text = "Waiting for you to sign in, in your browser…";
+            all = all.child(label(text, 13.0, 400.0, dim()));
+        } else if turn.error.as_deref().is_some_and(chat::is_signed_out) {
+            let text = "You're signed out of Claude. Press Enter to sign in.";
+            all = all.child(label(text, 13.0, 400.0, ink()));
+        } else if let Some(error) = &turn.error {
             all = all.child(label(error, 13.0, 400.0, rgb(0xffb4a8)).w_full());
         } else if !turn.is_done && turn.answer.is_empty() {
             all = all.child(label("Thinking…", 13.0, 400.0, dim()));
