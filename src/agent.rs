@@ -230,6 +230,19 @@ mod tests {
         assert!(error.to_string().contains("no answer"), "{error}");
     }
 
+    /// Asks the signed-in Claude for real. Keeps what it made in `GLINT_DESIGN`, a folder.
+    #[test]
+    #[ignore = "uses the user's Claude account"]
+    fn claude_designs_an_animated_background() {
+        let folder = std::path::PathBuf::from(std::env::var_os("GLINT_DESIGN").unwrap());
+        let request = "slow koi pond at night with glowing lily pads, fully animated";
+        let started = std::time::Instant::now();
+        let look = design(request, &Look::default(), None, &folder).unwrap();
+        println!("{:?}: {look:?}", started.elapsed());
+        assert_eq!(look.scene, Scene::Custom);
+        fs::write(folder.join("made.toml"), look.write().unwrap()).unwrap();
+    }
+
     #[test]
     fn agents_get_the_skill() {
         let home = tempfile::tempdir().unwrap();
