@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::clipboard::Content;
+use crate::look::Look;
 use crate::rows::Mode;
 
 /// What a row does when picked.
@@ -77,6 +78,24 @@ pub enum Action {
     FindPackages(String),
     /// Lists installed apps with this in their name, to uninstall one.
     FindInstalled(String),
+    /// Puts a look on.
+    Wear(Box<Look>),
+    /// Keeps the look in use under a name.
+    SaveLook(String),
+    /// Drops a saved look.
+    ForgetLook(String),
+    /// Has the user's agent change the look as described.
+    Design(String),
+    /// Makes a look from the wallpaper's colours.
+    MatchWallpaper,
+    /// Makes a random look.
+    Surprise,
+    /// Goes back to the look before this one.
+    UndoLook,
+    /// Stops putting this first, by `Row::id`.
+    Unlearn(String),
+    /// Teaches the user's agents to customize the launcher.
+    TeachAgents,
     /// Asks Claude, in the launcher.
     Ask(String),
     /// Signs in to Claude, in the browser.
@@ -98,6 +117,7 @@ impl Action {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Show(Mode::Confirm(_, action)) => action.label(),
+            Self::Show(Mode::Choose(_)) => "Choose",
             Self::Wm(command, _) if command.starts_with("move") => "Move here",
             Self::Wm(command, _) if command.starts_with("focus") => "Go there",
             Self::Launch(_) | Self::Open(_) | Self::Web(_) | Self::Show(_) => "Open",
@@ -120,6 +140,15 @@ impl Action {
             Self::Wm(..) => "Do it",
             Self::Stop(..) => "Stop",
             Self::FindPackages(_) | Self::FindInstalled(_) => "Find",
+            Self::Wear(_) => "Use this",
+            Self::SaveLook(_) => "Save",
+            Self::ForgetLook(_) => "Forget",
+            Self::Design(_) => "Design it",
+            Self::MatchWallpaper => "Match",
+            Self::Surprise => "Go",
+            Self::UndoLook => "Undo",
+            Self::TeachAgents => "Teach",
+            Self::Unlearn(_) => "Stop putting this first",
             Self::Ask(_) => "Ask",
             Self::SignIn => "Open browser",
             Self::Screenshot => "Capture",

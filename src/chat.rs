@@ -15,7 +15,7 @@ use crate::winget::NO_WINDOW;
 const MODEL: &str = "sonnet";
 
 /// How to answer. The panel shows plain text.
-const STYLE: &str = "You answer quick questions inside a small launcher window. Be brief and \
+pub const STYLE: &str = "You answer quick questions inside a small launcher window. Be brief and \
     direct. Write plain text only: no Markdown, no headings, no asterisks, no tables.";
 
 /// One question and its answer so far.
@@ -45,11 +45,12 @@ pub struct Chat {
 }
 
 impl Chat {
-    /// Starts Claude in `folder`, without tools or the user's settings. `tell` gets the answers.
-    pub fn start(folder: &Path, tell: impl Fn(News) + Send + 'static) -> Result<Self> {
+    /// Starts Claude in `folder`, without tools or the user's settings. `style` is how to answer,
+    /// and `tell` gets the answers.
+    pub fn start(folder: &Path, style: &str, tell: impl Fn(News) + Send + 'static) -> Result<Self> {
         let mut child = Command::new(program())
             .args(["-p", "--safe-mode", "--no-session-persistence", "--verbose"])
-            .args(["--tools", "", "--model", MODEL, "--system-prompt", STYLE])
+            .args(["--tools", "", "--model", MODEL, "--system-prompt", style])
             .args(["--input-format", "stream-json"])
             .args([
                 "--output-format",

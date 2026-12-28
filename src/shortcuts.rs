@@ -36,6 +36,11 @@ open = "https://www.google.com/maps/search/{query}"
 # [[snippet]]
 # name = "Email sign-off"
 # text = "Best regards"
+
+# Who designs looks under "Customize Glint". Claude does unless this is set. The command gets
+# the request on its input and prints its answer.
+# [agent]
+# command = "codex exec --skip-git-repo-check -"
 "#;
 
 /// A place to open, or to search.
@@ -78,6 +83,12 @@ pub struct Snippet {
     pub text: String,
 }
 
+/// The user's own agent.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Agent {
+    pub command: String,
+}
+
 /// Everything in the file.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -88,6 +99,7 @@ pub struct Shortcuts {
     pub aliases: Vec<Alias>,
     #[serde(rename = "snippet")]
     pub snippets: Vec<Snippet>,
+    pub agent: Option<Agent>,
 }
 
 impl Shortcuts {

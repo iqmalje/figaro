@@ -8,7 +8,8 @@ publish = false
 
 [dependencies]
 # Same rev as glaze-hud, so both share one UI toolkit.
-rune = { git = "https://github.com/anomalyco/rune", rev = "86df731b7171f52c9918f288784dda6ed0327289" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "86df731b7171f52c9918f288784dda6ed0327289", features = ["windows-system-material"] }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "86df731b7171f52c9918f288784dda6ed0327289" }
 # GlazeWM connection, workspace snapshots and icon tiles.
 glaze-hud = { git = "file:///C:/Users/iqmal/Documents/glaze-hud", rev = "787c042da7e05f4b9ecf16f0911771708c998f1c" }
 anyhow = "1"
@@ -17,13 +18,15 @@ base64 = "0.22"
 emojis = "0.9"
 # Images on the clipboard. Rune builds both already.
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The one Rune draws with.
+wgpu = { version = "~30.0.1", default-features = false, features = ["dx12", "parking_lot", "std", "wgsl"] }
 windows = { version = "0.62", features = [
   "Foundation",
   "UI_ViewManagement",

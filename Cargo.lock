@@ -126,6 +126,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -1218,12 +1219,14 @@ dependencies = [
  "image",
  "jiff",
  "rune",
+ "rune-fx",
  "serde",
  "serde_json",
  "tempfile",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "wgpu",
  "windows",
 ]
 
@@ -3077,6 +3080,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-fx"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=86df731b7171f52c9918f288784dda6ed0327289#86df731b7171f52c9918f288784dda6ed0327289"
+dependencies = [
+ "bytemuck",
+ "rune-motion",
+ "rune-staging",
+ "wgpu",
+]
+
+[[package]]
 name = "rune-gpu"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=86df731b7171f52c9918f288784dda6ed0327289#86df731b7171f52c9918f288784dda6ed0327289"
@@ -3791,7 +3805,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.7",
  "windows-sys 0.61.2",

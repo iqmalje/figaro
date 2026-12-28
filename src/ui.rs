@@ -2,8 +2,9 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,7 +12,6 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use glaze_hud::BridgeEvent;
 use glaze_hud::icons::{self, Icons};
-use rune::tok::TextStyle;
 use rune::{
     Align, AppHandle, AppSpec, Color, Cx, DisplayTarget, El, Key, KeyEvent, OverlayPlacement,
     Pixels, ScreenEdge, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text_input,
@@ -23,20 +23,17 @@ use crate::calc::{self, Answer};
 use crate::chat::{self, Chat, News, SignIn, Turn};
 use crate::clipboard::{self, Clip, Content};
 use crate::files::{self, Entry, Preview};
+use crate::habits;
+use crate::look::{self, Look, Scene};
 use crate::rows::{Icon, Mode, Prompt, Row, Section, Sources, glyph, plain, section};
 use crate::shortcuts;
-use crate::style::{
-    self, RADIUS, UI_FONT, dim, glass, glyph as icon_text, ink, keycap, label, rgb, separator,
-};
+use crate::style::{self, Backdrop, SHADOW, Style, glyph as icon_text, rgb};
 use crate::world::Rates;
-use crate::{color, processes, winget};
+use crate::{agent, color, picture, processes, shader, winget};
 
-/// Room around the panel for its shadow.
-const SHADOW: f32 = 18.0;
 const SEARCH_H: f32 = 56.0;
 const LIST_H: f32 = 384.0;
 const FOOTER_H: f32 = 44.0;
-const ROW_H: f32 = 40.0;
 const HEAD_H: f32 = 26.0;
 /// The window's size in points.
 pub const SIZE: (f32, f32) = (
@@ -44,7 +41,7 @@ pub const SIZE: (f32, f32) = (
     SEARCH_H + LIST_H + FOOTER_H + 2.0 + 2.0 * SHADOW,
 );
 /// Points from the top of the screen to the window.
-const TOP: f32 = 200.0;
+const TOP: f32 = 182.0;
 /// How old apps and files may get before opening the launcher refreshes them.
 const STALE: Duration = Duration::from_secs(30);
 /// How long GlazeWM gets to notice a window it's about to be told something about.
@@ -56,6 +53,48 @@ const MAX_RECENT: usize = 50;
 
 /// An icon ready to draw, with the letter to put on it if it's a fallback tile.
 type Picture = (Pixels, Option<char>);
+
+/// A file a look's background needs.
+#[derive(Debug, Clone, PartialEq)]
+enum Source {
+    /// This picture, or the wallpaper.
+    Picture(Option<PathBuf>),
+    /// The background with this file name.
+    Shader(String),
+}
+
+impl Source {
+    /// What `look` needs, if anything.
+    fn of(look: &Look) -> Option<Self> {
+        match look.scene {
+            Scene::Picture => Some(Self::Picture(look.picture.clone())),
+            Scene::Custom => Some(Self::Shader(look.shader.clone().unwrap_or_default())),
+            _ => None,
+        }
+    }
+
+    /// Reads it. This can take a moment.
+    fn load(&self, folder: &Path) -> Result<Asset> {
+        Ok(match self {
+            Self::Picture(path) => {
+                let loaded = picture::load(path.as_deref())?;
+                Asset::Picture(Backdrop {
+                    pixels: picture(loaded.width, loaded.height, loaded.rgba),
+                    extremes: loaded.extremes,
+                })
+            }
+            Self::Shader(name) => {
+                Asset::Shader(shader::load(&folder.join(look::BACKGROUNDS), name)?)
+            }
+        })
+    }
+}
+
+/// A background's file, loaded.
+enum Asset {
+    Picture(Backdrop),
+    Shader(Arc<str>),
+}
 
 /// Somewhere to come back to.
 struct Place {
@@ -94,7 +133,20 @@ pub struct Glint {
     app_icons: HashMap<String, Picture>,
     window_icons: HashMap<String, Picture>,
     icons: Icons,
-    accent: Color,
+    /// Windows' accent colour, `0xRRGGBB`.
+    accent: u32,
+    /// The picked look, worn until something else is picked.
+    trying: Option<Look>,
+    /// The look before the last change.
+    older_look: Option<Look>,
+    /// What the background needs, once it's loaded.
+    asset: Option<(Source, Asset)>,
+    /// What's being loaded.
+    loading: Option<Source>,
+    /// What couldn't be, so it isn't tried over and over.
+    unusable: Option<Source>,
+    /// Where the look, saved looks and backgrounds are kept, if anywhere.
+    pub folder: Option<PathBuf>,
     /// The window, absent in headless tests.
     pub window: Option<AppHandle<Glint>>,
     /// The window's native handle, 0 until it exists.
@@ -147,6 +199,12 @@ impl Default for Glint {
             window_icons: HashMap::new(),
             icons: Icons::new(32),
             accent: style::accent(),
+            trying: None,
+            older_look: None,
+            asset: None,
+            loading: None,
+            unusable: None,
+            folder: None,
             window: None,
             native: Rc::default(),
             glazewm: None,
@@ -188,6 +246,7 @@ impl Glint {
         self.behind = clipboard::front();
         self.accent = style::accent();
         self.load_shortcuts();
+        self.load_look();
         self.search();
         if self.refreshed.elapsed() > STALE
             && let Some(refresh) = &self.refresh
@@ -258,6 +317,14 @@ impl Glint {
         }
     }
 
+    /// Shows a few ordinary rows, for a picture of the look.
+    pub fn show_sample(&mut self) {
+        self.sources.apps = ["Browser", "Mail", "Music", "Photos"]
+            .map(|name| App::new(name.into(), name.into(), None))
+            .into();
+        self.search();
+    }
+
     /// Takes a fresh list of apps.
     pub fn set_apps(&mut self, apps: Vec<App>) {
         self.sources.apps = apps;
@@ -318,6 +385,169 @@ impl Glint {
             Err(e) => format!("Not saved: {e}"),
         });
         self.load_shortcuts();
+    }
+
+    /// The look to draw.
+    pub fn look(&self) -> &Look {
+        self.trying.as_ref().unwrap_or(&self.sources.look)
+    }
+
+    /// The custom background to draw, if the look has one and it's ready.
+    pub fn shader(&self) -> Option<Arc<str>> {
+        match &self.asset {
+            Some((source, Asset::Shader(shader)))
+                if Source::of(self.look()).as_ref() == Some(source) =>
+            {
+                Some(shader.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the window is open.
+    pub fn is_shown(&self) -> bool {
+        self.shown_at.is_some()
+    }
+
+    /// Reads the look, which the user or an agent may have changed. A mistake keeps the last one.
+    pub fn load_look(&mut self) {
+        let Some(folder) = &self.folder else { return };
+        match look::load(&folder.join(look::FILE)) {
+            Ok(look) if look != self.sources.look => {
+                self.older_look = Some(std::mem::replace(&mut self.sources.look, look));
+                self.sources.has_older_look = true;
+            }
+            Ok(_) => {}
+            Err(e) => self.notice = Some(format!("Mistake in look.toml: {e:#}")),
+        }
+        // Its file may have changed too. The loaded one is worn until then.
+        self.unusable = None;
+        self.loading = None;
+        self.load_asset(true);
+    }
+
+    /// Loads what the look's background needs, unless that's done and `again` isn't set.
+    fn load_asset(&mut self, again: bool) {
+        let wanted = Source::of(self.look());
+        let is_there = self.asset.as_ref().map(|(source, _)| source) == wanted.as_ref();
+        if self.loading.is_some() || self.unusable == wanted || (is_there && !again) {
+            return;
+        }
+        let (Some(source), Some(app), Some(folder)) =
+            (wanted, self.window.clone(), self.folder.clone())
+        else {
+            return;
+        };
+        self.loading = Some(source.clone());
+        thread::spawn(move || {
+            let result = source.load(&folder);
+            app.update(move |s, _| {
+                // Superseded by a reload.
+                if s.loading.as_ref() != Some(&source) {
+                    return;
+                }
+                s.loading = None;
+                match result {
+                    Ok(asset) => s.asset = Some((source, asset)),
+                    Err(e) => {
+                        s.notice = Some(format!("{e:#}"));
+                        s.unusable = Some(source);
+                    }
+                }
+                // Something else may have been picked meanwhile.
+                s.load_asset(false);
+            });
+        });
+    }
+
+    /// Loads what the look needs before returning, for a picture of it.
+    pub fn load_asset_now(&mut self, folder: &Path) -> Result<()> {
+        if let Some(source) = Source::of(&self.sources.look) {
+            let asset = source.load(folder)?;
+            self.asset = Some((source, asset));
+        }
+        Ok(())
+    }
+
+    /// Puts `look` on and keeps it.
+    fn wear(&mut self, look: Look) {
+        self.trying = None;
+        if let Some(folder) = &self.folder {
+            let saved = look
+                .write()
+                .and_then(|text| Ok(std::fs::write(folder.join(look::FILE), text)?));
+            if let Err(e) = saved {
+                self.notice = Some(format!("Not saved: {e:#}"));
+            }
+        }
+        self.sources.look = look;
+        self.search();
+    }
+
+    /// Puts a whole new look on, to go back from with "Undo".
+    fn change_look(&mut self, look: Look) {
+        if look != self.sources.look {
+            self.older_look = Some(self.sources.look.clone());
+            self.sources.has_older_look = true;
+        }
+        self.wear(look);
+    }
+
+    /// Reads the saved looks and backgrounds.
+    fn load_library(&mut self) {
+        let Some(folder) = &self.folder else { return };
+        match look::load_library(folder) {
+            Ok(library) => self.sources.library = library,
+            Err(e) => self.notice = Some(format!("Mistake in looks.toml: {e:#}")),
+        }
+    }
+
+    /// Changes the saved looks with `change`.
+    fn change_library(&mut self, change: impl FnOnce(&mut Vec<Look>)) {
+        self.load_library();
+        let Some(folder) = &self.folder else { return };
+        // Writing over a file with a mistake in it would lose what it has.
+        if self.notice.is_none() {
+            change(&mut self.sources.library.looks);
+            let saved = look::save_all(folder, &self.sources.library.looks);
+            self.notice =
+                Some(saved.map_or_else(|e| format!("Not saved: {e:#}"), |()| "Done".into()));
+        }
+        self.search();
+    }
+
+    /// Puts on the look that `work` makes, which takes a while. `busy` is shown until then.
+    fn make_look(
+        &mut self,
+        busy: &'static str,
+        work: impl FnOnce() -> Result<Look> + Send + 'static,
+    ) {
+        // A failure is news beside the list, not something in place of it.
+        self.wait_for(
+            busy,
+            move || Ok(work()),
+            |s, look| match look {
+                Ok(look) => {
+                    s.notice = Some(format!("Made “{}”", look.name));
+                    s.load_library();
+                    s.change_look(look);
+                }
+                Err(e) => s.notice = Some(format!("{e:#}")),
+            },
+        );
+        self.notice = Some(busy.into());
+    }
+
+    /// Changes the picked setting by one step. Returns whether one was picked.
+    fn step_setting(&mut self, step: isize) -> bool {
+        let Some(Action::Show(Mode::Choose(setting))) = self.row().map(|r| &r.action) else {
+            return false;
+        };
+        let look = setting.step(&self.sources.look, &self.sources.library, step);
+        if let Some(look) = look {
+            self.wear(look);
+        }
+        true
     }
 
     /// Does `work` on its own thread, then hands its result to `then`, unless something else was
@@ -417,7 +647,7 @@ impl Glint {
                     }
                 });
             };
-            match Chat::start(&files::home(), tell) {
+            match Chat::start(&files::home(), chat::STYLE, tell) {
                 Ok(chat) => self.chat = Some(chat),
                 Err(e) => return self.problem = Some(format!("{e:#}")),
             }
@@ -617,6 +847,15 @@ impl Glint {
         self.query = query;
         self.query.focused = true;
         self.search();
+        // Opens on what's in use, so nothing changes until something else is picked.
+        if let Mode::Choose(_) = self.mode {
+            let rows = self.sections.iter().flat_map(|s| &s.rows);
+            let is_worn =
+                |r: &Row| matches!(&r.action, Action::Wear(look) if **look == self.sources.look);
+            self.picked = rows.into_iter().position(is_worn).unwrap_or(0);
+            self.update_preview();
+            self.reveal_picked(tx);
+        }
     }
 
     /// Comes back from the last menu, prompt or question, or from all of them. Returns whether
@@ -651,6 +890,7 @@ impl Glint {
         self.query.focused = true;
         self.picked = 0;
         match self.mode {
+            Mode::Customize => self.load_library(),
             Mode::Programs => self.sources.programs = processes::list(),
             Mode::Uninstall => self.wait_for("Listing apps…", winget::installed, |s, found| {
                 s.sources.packages = found;
@@ -706,8 +946,13 @@ impl Glint {
         self.update_preview();
     }
 
-    /// Reads the preview for the picked file or copy.
+    /// Reads the preview for the picked file or copy, and tries on a picked look.
     fn update_preview(&mut self) {
+        self.trying = match self.row().map(|r| &r.action) {
+            Some(Action::Wear(look)) => Some((**look).clone()),
+            _ => None,
+        };
+        self.load_asset(false);
         self.picture = None;
         let path = match self.row().map(|r| &r.action) {
             Some(Action::Browse(path) | Action::Open(path))
@@ -779,6 +1024,9 @@ impl Glint {
                     self.dig(Mode::Menu(menu), tx);
                 }
             }
+            Key::Left if self.query.text.is_empty() => return self.step_setting(-1),
+            Key::Right if self.query.text.is_empty() => return self.step_setting(1),
+            Key::Command(',') => self.go(Mode::Customize, tx),
             Key::Enter => {
                 let action = self.row().and_then(|r| {
                     if ev.mods.cmd {
@@ -799,13 +1047,15 @@ impl Glint {
     /// Carries out a row's action.
     fn run(&mut self, action: Action, tx: &mut Tx) {
         self.remember(&action);
+        self.learn();
         match action {
             Action::Browse(folder) => return self.go(Mode::Files(folder), tx),
             Action::Show(
                 mode @ (Mode::Prompt(_)
                 | Mode::Confirm(..)
                 | Mode::MoveFile(_)
-                | Mode::MoveWindow(_)),
+                | Mode::MoveWindow(_)
+                | Mode::Choose(_)),
             ) => return self.dig(mode, tx),
             Action::Show(mode) => return self.go(mode, tx),
             Action::Type(text) => {
@@ -839,6 +1089,59 @@ impl Glint {
             Action::SaveSnippet(name, text) => {
                 self.surface(true, tx);
                 return self.add_shortcut("snippet", [("name", &name), ("text", &text)]);
+            }
+            Action::Wear(look) => {
+                self.surface(true, tx);
+                return self.change_look(*look);
+            }
+            Action::SaveLook(name) => {
+                self.surface(true, tx);
+                self.sources.look.name = name;
+                let look = self.sources.look.clone();
+                self.wear(look.clone());
+                return self.change_library(|looks| {
+                    looks.retain(|l| l.name != look.name);
+                    looks.insert(0, look);
+                });
+            }
+            Action::ForgetLook(name) => {
+                self.surface(true, tx);
+                return self.change_library(|looks| looks.retain(|l| l.name != name));
+            }
+            Action::Design(request) => {
+                self.surface(true, tx);
+                let Some(folder) = &self.folder else { return };
+                let folder = folder.join(look::BACKGROUNDS);
+                let look = self.sources.look.clone();
+                let agent = self.sources.shortcuts.agent.as_ref();
+                let command = agent.map(|a| a.command.clone());
+                return self.make_look(
+                    "Designing it. This can take a minute or two…",
+                    move || agent::design(&request, &look, command.as_deref(), &folder),
+                );
+            }
+            Action::MatchWallpaper => {
+                return self.make_look("Looking at your wallpaper…", picture::match_wallpaper);
+            }
+            Action::Surprise => return self.change_look(Look::random()),
+            Action::UndoLook => {
+                if let Some(look) = self.older_look.take() {
+                    self.change_look(look);
+                }
+                return;
+            }
+            Action::Unlearn(id) => {
+                self.surface(true, tx);
+                self.sources.habits.forget(&id);
+                self.save_habits();
+                return self.search();
+            }
+            Action::TeachAgents => {
+                self.notice = Some(match agent::install_skill(&files::home()) {
+                    Ok(names) => format!("Done for {}", names.join(", ")),
+                    Err(e) => format!("{e:#}"),
+                });
+                return;
             }
             Action::Rename(..) | Action::Move(..) | Action::Recycle(_) => {
                 self.surface(true, tx);
@@ -921,6 +1224,33 @@ impl Glint {
         });
     }
 
+    /// Learns that the picked row was wanted for what's typed.
+    fn learn(&mut self) {
+        let query = self.query.text.trim().to_lowercase();
+        // A command to run or a sum says nothing about what else to find.
+        if self.mode != Mode::Root
+            || query.is_empty()
+            || query.starts_with('>')
+            || self.answer.is_some()
+        {
+            return;
+        }
+        if let Some(id) = self.row().and_then(Row::id) {
+            let now = jiff::Timestamp::now().as_second();
+            self.sources.habits.learn(&query, &id, now);
+            self.save_habits();
+        }
+    }
+
+    /// Writes what was learned, if it's kept.
+    fn save_habits(&self) {
+        if let Some(folder) = &self.folder
+            && let Err(e) = self.sources.habits.save(&folder.join(habits::FILE))
+        {
+            tracing::warn!("couldn't save habits: {e:#}");
+        }
+    }
+
     /// Moves the app behind `action` to the front of the recent ones.
     fn remember(&mut self, action: &Action) {
         let Some(Row {
@@ -997,6 +1327,7 @@ pub fn app_spec() -> AppSpec<Glint> {
                 s.mode = Mode::Menu(menu);
                 s.fill("");
             }),
+            ("customize", |s| scene(s, Mode::Customize, "")),
             ("clipboard", |s| {
                 for text in [
                     "Meeting moved to 3 pm",
@@ -1056,57 +1387,65 @@ fn scene(s: &mut Glint, mode: Mode, query: &str) {
 
 /// The whole window: the panel with room for its shadow.
 fn view(s: &Glint, cx: &mut Cx<Glint>) -> El {
-    let scale = cx.env().scale;
-    let mut body = row().h(LIST_H).w_full().child(list(s, scale));
+    let picture = match &s.asset {
+        Some((source, Asset::Picture(picture)))
+            if Source::of(s.look()).as_ref() == Some(source) =>
+        {
+            Some(picture)
+        }
+        _ => None,
+    };
+    let st = &Style::new(
+        s.look(),
+        s.accent,
+        picture.map_or(&[], |p| &p.extremes),
+        cx.env().scale,
+        cx.system_reduced_transparency(),
+    );
+    let mut body = row().h(LIST_H).w_full().child(list(s, st));
     if s.mode.has_preview() && s.row().is_some() {
-        body = body.child(preview(s));
+        body = body.child(preview(s, st));
     }
     let content = col()
         .w_full()
-        // Everything lands at once, and only the glass box moves. Rune otherwise fades every change.
+        // Everything lands at once, and only the marker moves. Rune otherwise fades every change.
         .instant_changes()
         // Everything that isn't a row, button or the search text moves the window.
         .window_drag()
-        .child(search_bar(s))
-        .child(separator())
+        .child(search_bar(s, st))
+        .child(st.separator())
         .child(body)
-        .child(separator())
-        .child(footer(s, scale));
-    let panel = style::panel(
-        el().key("panel").w_full().h_full(),
-        scale,
-        cx.system_reduced_transparency(),
-    );
+        .child(st.separator())
+        .child(footer(s, st));
     col()
         .w_full()
         .h_full()
         .padding(SHADOW)
-        .child(panel.child(content))
+        .child(st.panel(content, picture))
 }
 
 /// The search field, after the current folder or list's name.
-fn search_bar(s: &Glint) -> El {
+fn search_bar(s: &Glint, st: &Style) -> El {
     let (name, hint) = (s.mode.name(), s.mode.hint());
-    let field = text_input(
-        &s.query,
-        TextStyle::new(18.0, 400.0).family(UI_FONT).lh(26.0),
-    )
-    .key("query")
-    .label("Search")
-    .single_line()
-    .grow(1.0)
-    .color(ink())
-    .placeholder(hint, dim())
-    .on_edit(|s: &mut Glint| &mut s.query)
-    .on_input_key(Glint::key)
-    .on_input_change(Glint::typed);
+    let field = text_input(&s.query, st.font(18.0, 400.0).lh(26.0))
+        .key("query")
+        .label("Search")
+        .single_line()
+        .grow(1.0)
+        // Long text scrolls inside the field instead of widening it.
+        .min_w(0.0)
+        .color(st.ink)
+        .placeholder(hint, st.dim)
+        .on_edit(|s: &mut Glint| &mut s.query)
+        .on_input_key(Glint::key)
+        .on_input_change(Glint::typed);
     let mut bar = row()
         .h(SEARCH_H)
         .w_full()
         .px(16.0)
         .gap(10.0)
         .items_center()
-        .child(icon_text(glyph::SEARCH, 16.0, dim()));
+        .child(icon_text(glyph::SEARCH, 16.0, st.dim));
     if let Some(name) = name {
         bar = bar.child(
             row()
@@ -1115,17 +1454,17 @@ fn search_bar(s: &Glint) -> El {
                 .label("Back")
                 .px(9.0)
                 .py(5.0)
-                .radius(RADIUS)
-                .fill(Color::WHITE.alpha(0.12))
+                .radius(st.radius)
+                .fill(st.tint(0.12))
                 .on_press_tx(|s: &mut Glint, tx| s.back(tx))
-                .child(label(name, 12.0, 600.0, ink())),
+                .child(st.label(name, 12.0, 600.0, st.ink)),
         );
     }
     bar.child(field)
 }
 
 /// The answer, if any, and every section.
-fn list(s: &Glint, scale: f32) -> El {
+fn list(s: &Glint, st: &Style) -> El {
     let mut list = col()
         .key("list")
         .grow(1.0)
@@ -1142,13 +1481,16 @@ fn list(s: &Glint, scale: f32) -> El {
                 .px(12.0)
                 .pt(12.0)
                 .gap(4.0)
-                .child(label(s.query.text.trim(), 13.0, 400.0, dim()).truncate())
-                .child(label(&answer.main, 34.0, 600.0, ink()).truncate())
-                .child(label(&answer.note, 13.0, 400.0, rgb(0xc3cddc))),
+                .child(
+                    st.label(s.query.text.trim(), 13.0, 400.0, st.dim)
+                        .truncate(),
+                )
+                .child(st.label(&answer.main, 34.0, 600.0, st.ink).truncate())
+                .child(st.label(&answer.note, 13.0, 400.0, st.soft)),
         );
     }
     if let Some(chat) = &s.chat {
-        list = list.child(conversation(&chat.turns, s.sign_in.is_some()));
+        list = list.child(conversation(&chat.turns, s.sign_in.is_some(), st));
     }
     let mut index = 0;
     for section in &s.sections {
@@ -1159,11 +1501,11 @@ fn list(s: &Glint, scale: f32) -> El {
                     .h(HEAD_H)
                     .px(10.0)
                     .items_center()
-                    .child(label(&section.title, 12.0, 400.0, dim()).truncate()),
+                    .child(st.label(&section.title, 12.0, 400.0, st.dim).truncate()),
             );
         }
         for item in &section.rows {
-            list = list.child(line(s, item, index, scale));
+            list = list.child(line(s, item, index, st));
             index += 1;
         }
     }
@@ -1190,52 +1532,57 @@ fn list(s: &Glint, scale: f32) -> El {
                 .key("empty")
                 .px(10.0)
                 .py(16.0)
-                .child(label(text, 13.0, 400.0, rgb(0xc3cddc)).w_full().wrap()),
+                .child(st.label(text, 13.0, 400.0, st.soft).w_full().wrap()),
         );
     }
     list
 }
 
 /// Questions to Claude and the answers so far.
-fn conversation(turns: &[Turn], is_signing_in: bool) -> El {
+fn conversation(turns: &[Turn], is_signing_in: bool, st: &Style) -> El {
     let mut all = col().key("chat").w_full().px(12.0).py(8.0).gap(10.0);
     for turn in turns {
-        all = all.child(label(&turn.question, 13.0, 600.0, dim()).w_full().wrap());
+        all = all.child(
+            st.label(&turn.question, 13.0, 600.0, st.dim)
+                .w_full()
+                .wrap(),
+        );
         if !turn.answer.is_empty() {
             all = all.child(
-                label(turn.answer.trim(), 14.0, 400.0, ink())
+                st.label(turn.answer.trim(), 14.0, 400.0, st.ink)
                     .w_full()
                     .wrap(),
             );
         }
         if is_signing_in && turn.error.is_some() {
             let text = "Waiting for you to sign in, in your browser…";
-            all = all.child(label(text, 13.0, 400.0, dim()));
+            all = all.child(st.label(text, 13.0, 400.0, st.dim));
         } else if turn.error.as_deref().is_some_and(chat::is_signed_out) {
             let text = "You're signed out of Claude. Press Enter to sign in.";
-            all = all.child(label(text, 13.0, 400.0, ink()));
+            all = all.child(st.label(text, 13.0, 400.0, st.ink));
         } else if let Some(error) = &turn.error {
-            all = all.child(label(error, 13.0, 400.0, rgb(0xffb4a8)).w_full().wrap());
+            all = all.child(st.label(error, 13.0, 400.0, st.alarm).w_full().wrap());
         } else if !turn.is_done && turn.answer.is_empty() {
-            all = all.child(label("Thinking…", 13.0, 400.0, dim()));
+            all = all.child(st.label("Thinking…", 13.0, 400.0, st.dim));
         }
     }
     all.child(el().key("chat-end").h(1.0).w_full())
 }
 
 /// One row.
-fn line(s: &Glint, item: &Row, index: usize, scale: f32) -> El {
+fn line(s: &Glint, item: &Row, index: usize, st: &Style) -> El {
+    let picked_ink = st.picked_ink.filter(|_| index == s.picked);
     let mut line = row()
         .key(format!("row-{index}"))
         .role("button")
         .label(item.title.clone())
-        .h(ROW_H)
+        .h(st.row_h)
         .w_full()
         .px(10.0)
         .gap(10.0)
         .items_center()
-        .radius(RADIUS)
-        .hover_fill(Color::WHITE.alpha(0.06))
+        .radius(st.radius)
+        .hover_fill(st.tint(0.06))
         .on_press_tx(move |s: &mut Glint, tx| {
             s.picked = index;
             if let Some(action) = s.row().map(|r| r.action.clone()) {
@@ -1243,38 +1590,57 @@ fn line(s: &Glint, item: &Row, index: usize, scale: f32) -> El {
             }
         });
     if index == s.picked {
-        line = line.child(style::sliding_glass(s.accent, scale));
+        line = line.child(st.sliding_marker());
     }
+    let icon = row_icon(s, &item.icon, index, st, picked_ink.unwrap_or(st.icon));
+    let ink = |usual| picked_ink.unwrap_or(usual);
     let mut line = line
-        .child(row_icon(s, &item.icon, index))
-        .child(label(&item.title, 13.0, 600.0, ink()).truncate());
+        .child(icon)
+        .child(st.label(&item.title, 13.0, 600.0, ink(st.ink)).truncate());
     if !item.sub.is_empty() {
-        line = line.child(label(&item.sub, 12.0, 400.0, dim()).truncate().min_w(0.0));
+        let sub = st.label(&item.sub, 12.0, 400.0, ink(st.dim));
+        line = line.child(sub.truncate().min_w(0.0));
     }
     line = line.child(spacer());
     if !item.tag.is_empty() {
-        line = line.child(label(&item.tag, 12.0, 400.0, rgb(0xc3cddc)));
+        line = line.child(st.label(&item.tag, 12.0, 400.0, ink(st.soft)));
     }
     line
 }
 
 /// The picture beside a row.
-fn row_icon(s: &Glint, icon: &Icon, index: usize) -> El {
+fn row_icon(s: &Glint, icon: &Icon, index: usize, st: &Style, ink: Color) -> El {
     const SIDE: f32 = 22.0;
     let picture = match icon {
         Icon::Glyph(g) => {
             return el()
                 .size(SIDE, SIDE)
                 .center()
-                .child(icon_text(*g, 16.0, rgb(0x8fd3ff)));
+                .child(icon_text(*g, 16.0, ink));
         }
         Icon::Emoji(text) => {
             return el()
                 .size(SIDE, SIDE)
                 .center()
-                .child(label(*text, 17.0, 400.0, ink()));
+                .child(st.label(*text, 17.0, 400.0, st.ink));
         }
-        Icon::Swatch(color) => return el().size(SIDE, SIDE).radius(5.0).fill(rgb(*color)),
+        Icon::Swatches(colors) => {
+            let last = colors.len().saturating_sub(1).max(1) as f32;
+            let stops = colors.iter().enumerate();
+            let stops: Vec<_> = stops.map(|(i, c)| (i as f32 / last, rgb(c.0))).collect();
+            return el()
+                .size(SIDE, SIDE)
+                .radius(5.0)
+                .border(1.0, st.tint(0.2))
+                .linear_gradient(std::f32::consts::FRAC_PI_4, stops);
+        }
+        Icon::Swatch(color) => {
+            return el()
+                .size(SIDE, SIDE)
+                .radius(5.0)
+                .border(1.0, st.tint(0.2))
+                .fill(rgb(*color));
+        }
         Icon::App(id) => s.app_icons.get(id),
         Icon::Process(name) => s.window_icons.get(name),
     };
@@ -1284,25 +1650,22 @@ fn row_icon(s: &Glint, icon: &Icon, index: usize) -> El {
         None if matches!(icon, Icon::Process(_)) => el()
             .size(SIDE, SIDE)
             .center()
-            .child(icon_text(glyph::APPS, 16.0, rgb(0x8fd3ff))),
+            .child(icon_text(glyph::APPS, 16.0, ink)),
         // Icons load in the background; keep their place.
-        None => el()
-            .size(SIDE, SIDE)
-            .radius(5.0)
-            .fill(Color::WHITE.alpha(0.08)),
+        None => el().size(SIDE, SIDE).radius(5.0).fill(st.tint(0.08)),
     }
 }
 
 /// The picked file or copy's contents and details.
-fn preview(s: &Glint) -> El {
+fn preview(s: &Glint, st: &Style) -> El {
     let content = match &s.picture {
         Some(pixels) => el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit),
-        None => mono_text(&s.preview.text),
+        None => mono_text(&s.preview.text, st),
     };
     let title = s.row().map(|r| r.title.as_str()).unwrap_or_default();
     row()
         .h_full()
-        .child(el().w(1.0).h_full().fill(Color::WHITE.alpha(0.07)))
+        .child(el().w(1.0).h_full().fill(st.tint(0.07)))
         .child(
             col()
                 .key("preview")
@@ -1310,28 +1673,28 @@ fn preview(s: &Glint) -> El {
                 .h_full()
                 .padding(16.0)
                 .gap(12.0)
-                .child(label(title, 14.0, 600.0, ink()).truncate())
+                .child(st.label(title, 14.0, 600.0, st.ink).truncate())
                 .child(
                     col()
                         .grow(1.0)
                         .min_h(0.0)
                         .w_full()
                         .padding(12.0)
-                        .clip_rounded(RADIUS)
-                        .fill(Color::BLACK.alpha(0.26))
+                        .clip_rounded(st.radius)
+                        .fill(st.well())
                         .child(content),
                 )
-                .child(label(&s.preview.meta, 12.0, 400.0, dim())),
+                .child(st.label(&s.preview.meta, 12.0, 400.0, st.dim)),
         )
 }
 
 /// File contents, wrapped to the pane.
-fn mono_text(text: &str) -> El {
-    style::mono(text).w_full().wrap()
+fn mono_text(text: &str, st: &Style) -> El {
+    st.mono(text).w_full().wrap()
 }
 
 /// The workspaces, and what the keys do.
-fn footer(s: &Glint, scale: f32) -> El {
+fn footer(s: &Glint, st: &Style) -> El {
     let mut bar = row().h(FOOTER_H).w_full().px(10.0).gap(6.0).items_center();
     let target = s.row().and_then(|r| match r.action {
         Action::Focus(handle) => Some(handle),
@@ -1363,13 +1726,17 @@ fn footer(s: &Glint, scale: f32) -> El {
             .gap(6.0)
             .items_center();
         if is_marked {
-            cell = cell.child(glass("workspace-marker", s.accent, scale));
+            cell = cell.child(st.marker("workspace-marker"));
         }
-        cell = cell.child(label(
+        cell = cell.child(st.label(
             workspace.label(),
             12.0,
             600.0,
-            if is_marked { ink() } else { dim() },
+            if is_marked {
+                st.picked_ink.unwrap_or(st.ink)
+            } else {
+                st.dim
+            },
         ));
         let mut seen: Vec<&str> = Vec::new();
         for window in &workspace.windows {
@@ -1389,7 +1756,8 @@ fn footer(s: &Glint, scale: f32) -> El {
         strip = strip.child(cell);
     }
     bar = bar.child(match &s.notice {
-        Some(notice) => label(notice, 12.0, 400.0, ink())
+        Some(notice) => st
+            .label(notice, 12.0, 400.0, st.ink)
             .key("notice")
             .truncate()
             .grow(1.0)
@@ -1397,9 +1765,16 @@ fn footer(s: &Glint, scale: f32) -> El {
         None => strip,
     });
     if let Some(item) = s.row() {
+        // In a search, the arrow keys move through its text.
+        if s.query.text.is_empty() && matches!(item.action, Action::Show(Mode::Choose(_))) {
+            bar = bar
+                .child(st.label("Change", 12.0, 400.0, st.dim))
+                .child(st.keycap("← →"))
+                .child(el().w(4.0));
+        }
         bar = bar
-            .child(label(item.action.label(), 12.0, 400.0, rgb(0xdbe2ec)))
-            .child(keycap("Enter"));
+            .child(st.label(item.action.label(), 12.0, 400.0, st.soft))
+            .child(st.keycap("Enter"));
         if let Some(other) = &item.other {
             let name = if matches!(other, Action::Launch(_)) {
                 "New window"
@@ -1408,14 +1783,14 @@ fn footer(s: &Glint, scale: f32) -> El {
             };
             bar = bar
                 .child(el().w(4.0))
-                .child(label(name, 12.0, 400.0, dim()))
-                .child(keycap("Ctrl Enter"));
+                .child(st.label(name, 12.0, 400.0, st.dim))
+                .child(st.keycap("Ctrl Enter"));
         }
         if !matches!(s.mode, Mode::Menu(_) | Mode::Prompt(_) | Mode::Confirm(..)) {
             bar = bar
                 .child(el().w(4.0))
-                .child(label("More", 12.0, 400.0, dim()))
-                .child(keycap("Ctrl K"));
+                .child(st.label("More", 12.0, 400.0, st.dim))
+                .child(st.keycap("Ctrl K"));
         }
     }
     bar
@@ -1646,7 +2021,13 @@ mod tests {
             };
             let mut rt = Runtime::new(
                 vec![turn],
-                |turns, _| col().w_full().child(conversation(turns, false)),
+                |turns, _| {
+                    col().w_full().child(conversation(
+                        turns,
+                        false,
+                        &Style::new(&Look::default(), 0, &[], 1.0, true),
+                    ))
+                },
                 SIZE,
                 env,
             );
@@ -1701,6 +2082,84 @@ mod tests {
         );
         rt.update(|s, tx| s.go(Mode::Root, tx));
         assert_eq!(rt.state.row().unwrap().title, "Terminal");
+    }
+
+    #[test]
+    fn a_pick_from_further_down_is_first_the_next_time_until_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = launcher();
+        rt.state.folder = Some(dir.path().to_path_buf());
+        type_text(&mut rt, "window");
+        let usual = rt.state.row().unwrap().clone();
+        let at = |s: &Glint, title: &str| {
+            let mut rows = s.sections.iter().flat_map(|x| &x.rows);
+            rows.position(|r| r.title == title)
+        };
+        // Opening a mode is a pick without side effects.
+        let wanted = "Switch window";
+        assert_ne!(usual.title, wanted);
+        for _ in 0..at(&rt.state, wanted).unwrap() {
+            press(&mut rt, Key::Down, false);
+        }
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.mode, Mode::Windows);
+
+        // After a restart, too.
+        let mut rt = launcher();
+        rt.state.sources.habits = habits::Habits::load(&dir.path().join(habits::FILE)).unwrap();
+        type_text(&mut rt, "window");
+        assert_eq!(rt.state.sections[0].title, "Your pick");
+        assert_eq!(rt.state.row().unwrap().title, wanted);
+        press(&mut rt, Key::Command('k'), true);
+        type_text(&mut rt, "stop putting");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.mode, Mode::Root);
+        assert_eq!(rt.state.row(), Some(&usual));
+    }
+
+    #[test]
+    fn themes_are_tried_on_and_kept_only_when_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = || look::load(&dir.path().join(look::FILE)).unwrap();
+        let mut rt = launcher();
+        rt.state.folder = Some(dir.path().to_path_buf());
+        press(&mut rt, Key::Command(','), true);
+        assert_eq!(rt.state.mode, Mode::Customize);
+        type_text(&mut rt, "theme");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.look(), &Look::default(), "the worn one is picked");
+
+        press(&mut rt, Key::Down, false);
+        let tried = rt.state.look().clone();
+        assert_ne!(tried, Look::default(), "it's worn while picked");
+        press(&mut rt, Key::Escape, false);
+        assert_eq!(rt.state.look(), &Look::default());
+        assert_eq!(saved(), Look::default());
+
+        rt.update(|s, tx| s.go(Mode::Customize, tx));
+        type_text(&mut rt, "theme");
+        press(&mut rt, Key::Enter, false);
+        press(&mut rt, Key::Down, false);
+        press(&mut rt, Key::Enter, false);
+        assert_eq!((rt.state.look(), saved()), (&tried, tried.clone()));
+
+        rt.update(|s, tx| s.go(Mode::Customize, tx));
+        while rt.state.row().unwrap().title != "Corners" {
+            press(&mut rt, Key::Down, false);
+        }
+        press(&mut rt, Key::Right, false);
+        assert_ne!(saved().corners, tried.corners);
+        rt.update(|s, tx| s.run(Action::UndoLook, tx));
+        assert_eq!(saved(), Look::default());
+    }
+
+    #[test]
+    fn long_text_stays_inside_the_search_field() {
+        let mut rt = launcher();
+        let place = rt.presented("query").unwrap().0;
+        type_text(&mut rt, &"wide ".repeat(60));
+        assert_eq!(rt.presented("query").unwrap().0, place);
+        assert!(place[0] + place[2] <= SIZE.0 - SHADOW, "{place:?}");
     }
 
     #[test]

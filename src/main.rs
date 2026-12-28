@@ -6,16 +6,22 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod agent;
 mod apps;
 mod calc;
 mod chat;
 mod clipboard;
 mod color;
+mod effects;
 mod files;
+mod habits;
+mod look;
+mod picture;
 mod processes;
 mod rows;
 mod search;
 mod settings;
+mod shader;
 mod shortcuts;
 mod store;
 mod style;
@@ -43,7 +49,16 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    if !rune::single_instance("dev.glint") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(("look", args)) = args
+        .split_first()
+        .map(|(first, rest)| (first.as_str(), rest))
+    {
+        return look_command(args);
+    }
+    // Debug builds draw their scenes while Glint runs.
+    let is_snapshot = cfg!(debug_assertions) && args.iter().any(|arg| arg == "--snap");
+    if !is_snapshot && !rune::single_instance("dev.glint") {
         tracing::info!("Glint is already running");
         return Ok(());
     }
@@ -73,6 +88,9 @@ fn main() -> anyhow::Result<()> {
     });
 
     let handle = app.handle();
+    let app = app.compositor(effects::Effects::new(
+        (!is_snapshot).then(|| handle.clone()),
+    ));
     let (refresh, requests) = channel();
     let sources = handle.clone();
     thread::Builder::new()
@@ -111,6 +129,15 @@ fn main() -> anyhow::Result<()> {
         glint.glazewm = Some(commands);
         glint.save_clips = Some(save_clips);
         if let Some(folder) = folder {
+            glint.folder = Some(folder.clone());
+            glint.sources.habits =
+                habits::Habits::load(&folder.join(habits::FILE)).unwrap_or_else(|e| {
+                    tracing::warn!("couldn't read habits: {e:#}");
+                    Default::default()
+                });
+            glint.load_look();
+            // There's nothing to go back to yet.
+            glint.sources.has_older_look = false;
             let read = |file: &PathBuf| std::fs::read_to_string(file).unwrap_or_default();
             let (recent, position) = (folder.join("recent.txt"), folder.join("position.txt"));
             glint.sources.recent = read(&recent).lines().map(String::from).collect();
@@ -124,6 +151,46 @@ fn main() -> anyhow::Result<()> {
     .run();
     glazewm.shutdown();
     Ok(())
+}
+
+/// What agents use to check their work: `look check FILE` and `look preview FILE PICTURE`. Neither
+/// changes the look in use, and both work while Glint runs.
+fn look_command(args: &[String]) -> anyhow::Result<()> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args[..] {
+        ["check", file] => check(file.as_ref()).map(drop),
+        ["preview", file, picture] => check(file.as_ref()).map(|glint| {
+            let args = ["--snap", picture, "--scale", "1.5", "--t", "6"];
+            let args = rune::tooling::Args::parse_from(args.map(String::from).to_vec());
+            let app = rune::App::new(ui::app_spec())
+                .window_options(WindowOptions {
+                    transparent: true,
+                    ..Default::default()
+                })
+                .compositor(effects::Effects::new(None))
+                .init(move || glint);
+            rune::tooling::headless(app, args);
+        }),
+        _ => Err(anyhow::anyhow!(
+            "use: look check FILE, or look preview FILE PICTURE.png"
+        )),
+    };
+    match &result {
+        Ok(()) => println!("ok"),
+        Err(e) => println!("{e:#}"),
+    }
+    // Printed already, and an error here would say it twice.
+    std::process::exit(i32::from(result.is_err()))
+}
+
+/// A launcher wearing the look in `file`, with sample rows, if everything about the look works.
+fn check(file: &std::path::Path) -> anyhow::Result<Glint> {
+    anyhow::ensure!(file.is_file(), "there's no {}", file.display());
+    let mut glint = Glint::default();
+    glint.sources.look = look::load(file)?;
+    glint.load_asset_now(&folder())?;
+    glint.show_sample();
+    Ok(glint)
 }
 
 /// Glint's folder, beside GlazeWM's and glaze-hud's.

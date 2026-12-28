@@ -113,7 +113,7 @@ fn name(clip: &Clip) -> String {
 }
 
 /// Encrypts bytes so that only this Windows user can read them.
-fn encrypt(bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn encrypt(bytes: &[u8]) -> Result<Vec<u8>> {
     let input = blob(bytes)?;
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: `input` points at `bytes`, which outlives the call; Windows allocates the output.
@@ -125,7 +125,7 @@ fn encrypt(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Reverses `encrypt`.
-fn decrypt(bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn decrypt(bytes: &[u8]) -> Result<Vec<u8>> {
     let input = blob(bytes)?;
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: as in `encrypt`.

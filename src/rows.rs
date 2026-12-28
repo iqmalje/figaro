@@ -11,6 +11,9 @@ use crate::calc::Answer;
 use crate::clipboard::{Clip, Content};
 use crate::color;
 use crate::files::Entry;
+use crate::habits::{Fit, Habits};
+use crate::look::{Hex, Library, Look, Scene, Setting};
+use crate::picture::ENDINGS;
 use crate::processes::Program;
 use crate::search::{best, loose, score, tier};
 use crate::settings;
@@ -21,6 +24,8 @@ use crate::winget::Package;
 const MAX_LISTED: usize = 200;
 /// Search results per kind.
 const MAX_HITS: usize = 5;
+/// Searches the web for what follows it.
+const SEARCH: &str = "https://www.google.com/search?q=";
 /// Apps shown before anything is typed.
 const RECENT: usize = 4;
 
@@ -56,6 +61,7 @@ pub mod glyph {
     pub const LAYOUT: char = '\u{E8A9}';
     pub const WARNING: char = '\u{E7BA}';
     pub const QUIT: char = '\u{E711}';
+    pub const UNDO: char = '\u{E7A7}';
 }
 
 /// What the launcher is showing.
@@ -94,6 +100,10 @@ pub enum Mode {
     Confirm(String, Box<Action>),
     /// A conversation with Claude.
     Chat,
+    /// Everything about the launcher's look.
+    Customize,
+    /// What one thing about the look can be.
+    Choose(Setting),
 }
 
 /// What typed text is for.
@@ -105,6 +115,10 @@ pub enum Prompt {
     Alias(String),
     /// A name for this text as a snippet.
     Snippet(String),
+    /// A name for the look in use.
+    Look,
+    /// What a new look should be like.
+    Design,
 }
 
 impl Mode {
@@ -129,7 +143,11 @@ impl Mode {
             Self::Prompt(Prompt::Alias(_)) => "Alias",
             Self::Prompt(Prompt::Snippet(_)) => "New snippet",
             Self::Confirm(..) => "Are you sure?",
+            Self::Prompt(Prompt::Look) => "Save this look",
+            Self::Prompt(Prompt::Design) => "Describe a look",
             Self::Chat => "Claude",
+            Self::Customize => "Customize",
+            Self::Choose(setting) => setting.name(),
         };
         Some(name.into())
     }
@@ -153,7 +171,13 @@ impl Mode {
             Self::Prompt(Prompt::Rename(_)) => "New name",
             Self::Prompt(Prompt::Alias(_)) => "Short name, such as z",
             Self::Prompt(Prompt::Snippet(_)) => "Name to find it by",
+            Self::Prompt(Prompt::Look) => "Name to find it by",
+            Self::Prompt(Prompt::Design) => "Such as rain on a neon city at night",
             Self::Chat => "Ask Claude",
+            Self::Choose(Setting::Background | Setting::Accent) => {
+                "Type to filter, or a color such as #ff8800"
+            }
+            Self::Choose(Setting::Colors) => "Type to filter, or colors such as #ff8800 #0044ff",
             _ => "Type to filter",
         }
     }
@@ -170,6 +194,8 @@ pub enum Icon {
     Emoji(&'static str),
     /// A colour, `0xRRGGBB`.
     Swatch(u32),
+    /// Colours side by side.
+    Swatches(Vec<Hex>),
 }
 
 /// One pickable line.
@@ -185,6 +211,23 @@ pub struct Row {
     pub action: Action,
     /// What Ctrl+Enter does.
     pub other: Option<Action>,
+}
+
+impl Row {
+    /// What tells it from other search results and stays the same between runs, if anything.
+    pub fn id(&self) -> Option<String> {
+        let (kind, name) = match (&self.icon, &self.action) {
+            (Icon::App(id), _) => ("app", id.as_str()),
+            (_, Action::Browse(path) | Action::Open(path)) if self.title != "Browse files" => {
+                ("file", path.to_str()?)
+            }
+            (_, Action::Paste(_)) => ("snippet", self.title.as_str()),
+            (_, Action::Ask(_)) => ("ask", self.title.as_str()),
+            (_, Action::Web(url)) if url.starts_with(SEARCH) => ("ask", self.title.as_str()),
+            _ => ("command", self.title.as_str()),
+        };
+        Some(format!("{kind}:{name}"))
+    }
 }
 
 /// A titled group of rows. An empty title shows none.
@@ -218,6 +261,14 @@ pub struct Sources {
     pub packages: Vec<Package>,
     /// What `packages` was searched for.
     pub searched: String,
+    /// What the user picks for what they type.
+    pub habits: Habits,
+    /// The look in use.
+    pub look: Look,
+    /// Whether there's a look to go back to.
+    pub has_older_look: bool,
+    /// Saved looks and custom backgrounds, while the look is customized.
+    pub library: Library,
 }
 
 impl Sources {
@@ -252,6 +303,8 @@ impl Sources {
                     plain("Cancel", "", glyph::QUIT, Action::Cancel),
                 ],
             )],
+            Mode::Customize => self.customize(&lower),
+            Mode::Choose(setting) => vec![section("", self.choices(*setting, query))],
             // Its rows depend on the conversation, which the UI has.
             Mode::Chat => Vec::new(),
             Mode::Root if query.is_empty() => vec![
@@ -304,7 +357,6 @@ impl Sources {
         // A command that starts with the query beats an app that merely contains it.
         let first = |s: &Section| self.rate(lower, &s.rows.first()?.title, loose);
         found.sort_by_key(|s| Reverse(first(s).map(tier)));
-        found.insert(0, section("Quicklink", self.link_search(query)));
         found.push(section("Snippets", self.snippets(lower, 2)));
         found.push(section(
             "Files and folders",
@@ -314,7 +366,56 @@ impl Sources {
                 .collect(),
         ));
         found.push(section(&format!("Use “{query}” with"), ask(query)));
+        if let Some(row) = self.learned(query, lower) {
+            let id = row.id();
+            for section in &mut found {
+                section.rows.retain(|r| r.id() != id);
+            }
+            found.insert(0, section("Your pick", vec![row]));
+        }
+        found.insert(0, section("Quicklink", self.link_search(query)));
         found
+    }
+
+    /// What the user picks for queries like this one, if it's still there.
+    fn learned(&self, query: &str, lower: &str) -> Option<Row> {
+        // An alias was chosen on purpose.
+        if self
+            .shortcuts
+            .aliases
+            .iter()
+            .any(|a| a.key.to_lowercase() == lower)
+        {
+            return None;
+        }
+        let now = jiff::Timestamp::now().as_second();
+        self.habits
+            .picks(lower, now)
+            .into_iter()
+            .find_map(|(id, fit)| {
+                let (kind, name) = id.split_once(':')?;
+                let row = match kind {
+                    "app" => self.app(self.apps.iter().find(|a| a.id == name)?),
+                    "file" => {
+                        let path = Path::new(name);
+                        file(self.files.iter().find(|f| f.path == path)?, true)
+                    }
+                    "command" => self.commands().into_iter().find(|r| r.title == name)?,
+                    "snippet" => {
+                        let lower = name.to_lowercase();
+                        let mut same = self.snippets(&lower, usize::MAX).into_iter();
+                        same.find(|r| r.title == name)?
+                    }
+                    // These take the query itself, so only for the very same one.
+                    "ask" if fit == Fit::Same => {
+                        ask(query).into_iter().find(|r| r.title == name)?
+                    }
+                    _ => return None,
+                };
+                let is_meant =
+                    fit != Fit::Beyond || loose(lower, &row.title.to_lowercase()).is_some();
+                is_meant.then_some(row)
+            })
     }
 
     /// How well `query` matches an app or command's `name`, by `matcher`. An alias beats
@@ -326,8 +427,8 @@ impl Sources {
         matcher(query, &name.to_lowercase())
     }
 
-    /// The best commands, quicklinks and settings pages for `query`.
-    fn command_hits(&self, query: &str, matcher: Matcher) -> Vec<Row> {
+    /// Every command, quicklink and settings page.
+    fn commands(&self) -> Vec<Row> {
         let mut all = commands();
         all.extend(self.shortcuts.links.iter().map(link));
         all.extend(settings::PAGES.iter().map(|(name, page)| {
@@ -337,6 +438,12 @@ impl Sources {
         if self.mistake.is_some() {
             all.push(edit_shortcuts());
         }
+        all
+    }
+
+    /// The best commands, quicklinks and settings pages for `query`.
+    fn command_hits(&self, query: &str, matcher: Matcher) -> Vec<Row> {
+        let all = self.commands();
         let hits = best(&all, MAX_HITS, |r| self.rate(query, &r.title, matcher));
         hits.into_iter().cloned().collect()
     }
@@ -550,6 +657,12 @@ impl Sources {
                 }
                 menu.push(item(glyph::DELETE, Action::Forget(content.clone())));
             }
+            Action::Wear(look)
+                if *mode == Mode::Choose(Setting::Theme)
+                    && self.library.looks.iter().any(|l| l.name == look.name) =>
+            {
+                menu.push(item(glyph::DELETE, Action::ForgetLook(look.name.clone())));
+            }
             _ => {}
         }
         let is_app = matches!(row.icon, Icon::App(_));
@@ -561,7 +674,152 @@ impl Sources {
             let find = Action::FindInstalled(row.title.clone());
             menu.push(plain("Uninstall…", "", glyph::DELETE, find));
         }
+        if let Some(id) = row.id().filter(|id| self.habits.knows(id)) {
+            menu.push(item(glyph::QUIT, Action::Unlearn(id)));
+        }
         menu
+    }
+
+    /// Everything about the look, and ways to get another.
+    fn customize(&self, query: &str) -> Vec<Section> {
+        let agent = match &self.shortcuts.agent {
+            Some(agent) => agent.command.split(' ').next().unwrap_or_default(),
+            None => "Claude",
+        };
+        let mut looks = vec![
+            plain(
+                "Describe a look…",
+                &format!("{agent} designs it, with its own animated background if need be"),
+                glyph::CHAT,
+                Action::Show(Mode::Prompt(Prompt::Design)),
+            ),
+            plain("Surprise me", "", glyph::EMOJI, Action::Surprise),
+            plain(
+                "Match my wallpaper",
+                "Takes its colors",
+                glyph::PICTURE,
+                Action::MatchWallpaper,
+            ),
+        ];
+        // Copied by a friend, or from another PC.
+        if let Some(Content::Text(text)) = self.clips.first().map(|clip| &clip.content)
+            && let Ok(look) = Look::parse_shared(text)
+            && look != self.look
+        {
+            let title = format!("Use the copied look “{}”", look.name);
+            looks.push(plain(&title, "", glyph::COPY, Action::Wear(look.into())));
+        }
+        if self.has_older_look {
+            looks.push(plain(
+                "Undo the last change",
+                "",
+                glyph::UNDO,
+                Action::UndoLook,
+            ));
+        }
+        let settings = Setting::ALL.into_iter().map(|setting| Row {
+            tag: setting.value(&self.look, &self.library),
+            icon: match setting {
+                Setting::Theme | Setting::Colors => Icon::Swatches(self.look.colors.clone()),
+                Setting::Background => Icon::Swatch(self.look.background.0),
+                Setting::Accent if let Some(accent) = self.look.accent => Icon::Swatch(accent.0),
+                _ => Icon::Glyph(glyph::SETTINGS),
+            },
+            ..plain(
+                setting.name(),
+                "",
+                glyph::SETTINGS,
+                Action::Show(Mode::Choose(setting)),
+            )
+        });
+        let mut keep = vec![plain(
+            "Save this look…",
+            "",
+            glyph::PIN,
+            Action::Show(Mode::Prompt(Prompt::Look)),
+        )];
+        if let Ok(text) = self.look.write() {
+            let copy = Action::Copy(text.as_str().into());
+            keep.push(plain(
+                "Copy this look",
+                "As text, to share",
+                glyph::COPY,
+                copy,
+            ));
+        }
+        keep.push(plain(
+            "Teach my agents to customize Glint",
+            "Adds a skill to Claude Code, Codex and others on this PC",
+            glyph::DOWNLOAD,
+            Action::TeachAgents,
+        ));
+        let sections = [
+            ("New look", looks),
+            ("This look", settings.collect()),
+            ("Keep", keep),
+        ];
+        let is_hit = |row: &Row| row.title.to_lowercase().contains(query);
+        sections
+            .into_iter()
+            .map(|(title, rows)| section(title, rows.into_iter().filter(is_hit).collect()))
+            .filter(|section| !section.rows.is_empty())
+            .collect()
+    }
+
+    /// What `setting` can be, matching `query`.
+    fn choices(&self, setting: Setting, query: &str) -> Vec<Row> {
+        let row = |title: &str, look: Look| Row {
+            icon: match setting {
+                Setting::Theme | Setting::Colors => Icon::Swatches(look.colors.clone()),
+                Setting::Background => Icon::Swatch(look.background.0),
+                Setting::Accent if let Some(accent) = look.accent => Icon::Swatch(accent.0),
+                Setting::Picture => Icon::Glyph(glyph::PICTURE),
+                _ => Icon::Glyph(glyph::SETTINGS),
+            },
+            tag: if look == self.look {
+                "In use".into()
+            } else {
+                String::new()
+            },
+            ..plain(title, "", glyph::SETTINGS, Action::Wear(look.into()))
+        };
+        let lower = query.to_lowercase();
+        let mut rows: Vec<Row> = setting
+            .choices(&self.look, &self.library)
+            .into_iter()
+            .filter(|(name, _)| name.to_lowercase().contains(&lower))
+            .map(|(name, look)| row(&name, look))
+            .collect();
+        if let Some(look) = setting.typed(&self.look, query) {
+            rows.insert(0, row(&format!("Use {query}"), look));
+        }
+        if setting == Setting::Picture {
+            let with = |picture: Option<PathBuf>| Look {
+                scene: Scene::Picture,
+                picture,
+                ..self.look.clone()
+            };
+            if "desktop wallpaper".contains(&lower) {
+                rows.push(row("Desktop wallpaper", with(None)));
+            }
+            let pictures: Vec<&Entry> = self
+                .files
+                .iter()
+                .filter(|f| !f.is_dir && ENDINGS.iter().any(|end| f.search.ends_with(end)))
+                .collect();
+            let hits = best(&pictures, MAX_LISTED, |f| {
+                if lower.is_empty() {
+                    Some(0)
+                } else {
+                    score(&lower, &f.search)
+                }
+            });
+            rows.extend(hits.into_iter().map(|f| Row {
+                sub: f.path.parent().map(crumb).unwrap_or_default(),
+                ..row(&f.name, with(Some(f.path.clone())))
+            }));
+        }
+        rows
     }
 
     /// The best apps for `query`, preferring open and recently used ones among similar names.
@@ -762,6 +1020,12 @@ fn commands() -> Vec<Row> {
             Action::Show(Mode::Chat),
         ),
         plain(
+            "Customize Glint",
+            "Themes, animated backgrounds, colors, fonts",
+            glyph::COLOR,
+            Action::Show(Mode::Customize),
+        ),
+        plain(
             "Snippets",
             "Text you saved to paste",
             glyph::NOTE,
@@ -946,6 +1210,19 @@ fn prompted(prompt: &Prompt, text: &str) -> Vec<Row> {
             let action = Action::SaveSnippet(text.into(), snippet.clone());
             plain(&title, line, glyph::NOTE, action)
         }
+        Prompt::Look => {
+            let title = format!("Save as “{text}”");
+            plain(&title, "", glyph::PIN, Action::SaveLook(text.into()))
+        }
+        Prompt::Design => {
+            let title = format!("Design “{text}”");
+            plain(
+                &title,
+                "Takes a minute or so",
+                glyph::CHAT,
+                Action::Design(text.into()),
+            )
+        }
     };
     vec![row]
 }
@@ -964,7 +1241,7 @@ fn ask(query: &str) -> Vec<Row> {
             "Search the web",
             "Google",
             glyph::WEB,
-            Action::Web(format!("https://www.google.com/search?q={q}")),
+            Action::Web(format!("{SEARCH}{q}")),
         ),
     ]
 }
@@ -1222,6 +1499,7 @@ pub mod tests {
                 name: text("Sign-off"),
                 text: text("Best"),
             }],
+            agent: None,
         };
         let root = |query| first(&sources, &Mode::Root, query);
         assert_eq!(
@@ -1236,6 +1514,37 @@ pub mod tests {
         assert_eq!(
             root("> npm run dev").action,
             Action::Terminal("npm run dev".into(), crate::files::home())
+        );
+    }
+
+    #[test]
+    fn a_pick_comes_first_the_next_time() {
+        let mut sources = sources();
+        let sections = sources.sections(&Mode::Root, "cl", None);
+        let rows: Vec<Row> = sections.into_iter().flat_map(|s| s.rows).collect();
+        let now = jiff::Timestamp::now().as_second();
+        // From the very bottom, too.
+        for wanted in rows.iter().rev() {
+            let id = wanted.id().unwrap();
+            for _ in 0..3 {
+                sources.habits.learn("cl", &id, now);
+            }
+            let sections = sources.sections(&Mode::Root, "cl", None);
+            assert_eq!(sections[0].rows[0], *wanted);
+            let all = sections.iter().flat_map(|s| &s.rows);
+            let same: Vec<_> = all.filter(|r| r.id() == wanted.id()).collect();
+            assert_eq!(same.len(), 1, "{same:?}");
+            sources.habits.forget(&id);
+        }
+        let first = |sources: &Sources, query| first(sources, &Mode::Root, query).title;
+        sources.habits.learn("cl", "app:gone", now);
+        assert_eq!(first(&sources, "cl"), "Claude", "what's gone is skipped");
+        sources.habits.learn("clipchamp", "command:Sleep", now);
+        assert_eq!(first(&sources, "clipc"), "Sleep");
+        assert_eq!(
+            first(&sources, "clipchamp video"),
+            "Ask Claude",
+            "that's something else"
         );
     }
 
