@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
+use std::thread;
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use glaze_hud::BridgeEvent;
 use glaze_hud::icons::{self, Icons};
 use rune::tok::TextStyle;
@@ -18,12 +20,16 @@ use rune::{
 use crate::actions::{self, Action};
 use crate::apps::App;
 use crate::calc::{self, Answer};
-use crate::clipboard::{self, Content};
+use crate::chat::{self, Chat, News, Turn};
+use crate::clipboard::{self, Clip, Content};
 use crate::files::{self, Entry, Preview};
-use crate::rows::{Icon, Mode, Row, Section, Sources, crumb, glyph};
+use crate::rows::{Icon, Mode, Prompt, Row, Section, Sources, glyph, plain, section};
+use crate::shortcuts;
 use crate::style::{
     self, RADIUS, UI_FONT, dim, glass, glyph as icon_text, ink, keycap, label, rgb, separator,
 };
+use crate::world::Rates;
+use crate::{color, processes, winget};
 
 /// Room around the panel for its shadow.
 const SHADOW: f32 = 18.0;
@@ -41,11 +47,22 @@ pub const SIZE: (f32, f32) = (
 const TOP: f32 = 200.0;
 /// How old apps and files may get before opening the launcher refreshes them.
 const STALE: Duration = Duration::from_secs(30);
+/// How long GlazeWM gets to notice a window it's about to be told something about.
+const FOLLOW: Duration = Duration::from_secs(1);
+/// How long the launcher takes to leave the screen before a colour is picked from it.
+const VANISH: Duration = Duration::from_millis(150);
 /// Launched apps remembered.
 const MAX_RECENT: usize = 50;
 
 /// An icon ready to draw, with the letter to put on it if it's a fallback tile.
 type Picture = (Pixels, Option<char>);
+
+/// Somewhere to come back to.
+struct Place {
+    mode: Mode,
+    query: TextEdit,
+    picked: usize,
+}
 
 /// The launcher.
 pub struct Glint {
@@ -59,8 +76,19 @@ pub struct Glint {
     preview: Preview,
     /// The picked image, shown in place of the preview's text.
     picture: Option<Pixels>,
-    /// Why the browsed folder can't be shown.
+    /// Why what's shown can't be.
     problem: Option<String>,
+    /// What's being waited for.
+    busy: Option<&'static str>,
+    /// Counts what was waited for, so late results of earlier work are dropped.
+    job: u64,
+    /// News shown at the bottom until the next key.
+    notice: Option<String>,
+    /// What's under a menu, prompt or question, outermost first.
+    under: Vec<Place>,
+    chat: Option<Chat>,
+    /// Exchange rates, once there are any.
+    pub rates: Option<Rates>,
     app_icons: HashMap<String, Picture>,
     window_icons: HashMap<String, Picture>,
     icons: Icons,
@@ -69,6 +97,14 @@ pub struct Glint {
     pub window: Option<AppHandle<Glint>>,
     /// The window's native handle, 0 until it exists.
     pub native: Rc<Cell<u64>>,
+    /// Sends GlazeWM commands.
+    pub glazewm: Option<Rc<glaze_hud::Core>>,
+    /// A command for a window, sent once GlazeWM has it focused.
+    waiting: Option<(u64, String, Instant)>,
+    /// Where the clipboard history goes to be saved.
+    pub save_clips: Option<Sender<Vec<Clip>>>,
+    /// The user's quicklinks, aliases and snippets, if they're kept.
+    pub shortcuts_file: Option<PathBuf>,
     /// Asks the background thread to refresh apps and files.
     pub refresh: Option<Sender<()>>,
     refreshed: Instant,
@@ -98,12 +134,22 @@ impl Default for Glint {
             preview: Preview::default(),
             picture: None,
             problem: None,
+            busy: None,
+            job: 0,
+            notice: None,
+            under: Vec::new(),
+            chat: None,
+            rates: None,
             app_icons: HashMap::new(),
             window_icons: HashMap::new(),
             icons: Icons::new(32),
             accent: style::accent(),
             window: None,
             native: Rc::default(),
+            glazewm: None,
+            waiting: None,
+            save_clips: None,
+            shortcuts_file: None,
             refresh: None,
             refreshed: Instant::now(),
             recent_file: None,
@@ -126,10 +172,20 @@ impl Glint {
         if self.shown_at.is_some() {
             return self.hide();
         }
+        // A conversation is still there when the launcher comes back.
+        if self.chat.is_none() || self.mode != Mode::Chat {
+            self.go(Mode::Root, tx);
+        }
+        self.open();
+    }
+
+    /// Shows the launcher as it is.
+    fn open(&mut self) {
         self.shown_at = Some(Instant::now());
         self.behind = clipboard::front();
         self.accent = style::accent();
-        self.go(Mode::Root, tx);
+        self.load_shortcuts();
+        self.search();
         if self.refreshed.elapsed() > STALE
             && let Some(refresh) = &self.refresh
         {
@@ -214,9 +270,218 @@ impl Glint {
     /// Remembers something copied.
     pub fn add_clip(&mut self, content: Content) {
         clipboard::remember(&mut self.sources.clips, content, jiff::Zoned::now());
+        self.clips_changed();
+    }
+
+    /// Takes the clipboard history of earlier runs.
+    pub fn set_clips(&mut self, clips: Vec<Clip>) {
+        self.sources.clips = clips;
+    }
+
+    /// Shows and saves the clipboard history.
+    fn clips_changed(&mut self) {
         if self.mode == Mode::Clipboard {
             self.search();
         }
+        if let Some(save) = &self.save_clips {
+            let _ = save.send(self.sources.clips.clone());
+        }
+    }
+
+    /// Reads the user's shortcuts. A mistake in the file keeps the ones from before it.
+    fn load_shortcuts(&mut self) {
+        let Some(file) = &self.shortcuts_file else {
+            return;
+        };
+        self.sources.mistake = None;
+        match shortcuts::load(file) {
+            Ok(shortcuts) => self.sources.shortcuts = shortcuts,
+            Err(e) => {
+                let mistake = format!("Mistake in glint.toml, {e}");
+                self.notice = Some(mistake.clone());
+                self.sources.mistake = Some(mistake);
+            }
+        }
+    }
+
+    /// Saves an entry in the user's shortcuts.
+    fn add_shortcut(&mut self, table: &str, fields: [(&str, &str); 2]) {
+        let Some(file) = &self.shortcuts_file else {
+            return;
+        };
+        let saved = shortcuts::add(file, table, fields);
+        self.notice = Some(match &saved {
+            Ok(()) => "Saved".into(),
+            Err(e) => format!("Not saved: {e}"),
+        });
+        self.load_shortcuts();
+    }
+
+    /// Does `work` on its own thread, then hands its result to `then`, unless something else was
+    /// opened meanwhile. `busy` is shown until then.
+    fn wait_for<T: Send + 'static>(
+        &mut self,
+        busy: &'static str,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        then: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        self.job += 1;
+        self.busy = Some(busy);
+        self.problem = None;
+        let (job, Some(app)) = (self.job, self.window.clone()) else {
+            return;
+        };
+        thread::spawn(move || {
+            let result = work();
+            app.update(move |s, _| {
+                if s.job != job {
+                    return;
+                }
+                s.busy = None;
+                match result {
+                    Ok(result) => then(s, result),
+                    Err(e) => s.problem = Some(format!("{e:#}")),
+                }
+                s.search();
+            });
+        });
+    }
+
+    /// Renames, moves or recycles a file, then shows how the folder looks now.
+    fn change_file(&mut self, action: Action) {
+        let Some(app) = self.window.clone() else {
+            return;
+        };
+        thread::spawn(move || {
+            crate::apps::init_com();
+            let result = actions::change_file(&action);
+            app.update(move |s, _| {
+                if let Err(e) = result {
+                    s.notice = Some(format!("{e:#}"));
+                }
+                if let Mode::Files(folder) = &s.mode {
+                    s.sources.folder = files::list(folder).unwrap_or_default();
+                    s.search();
+                }
+                if let Some(refresh) = &s.refresh {
+                    let _ = refresh.send(());
+                }
+            });
+        });
+    }
+
+    /// Tells GlazeWM `command`, about `window` if given.
+    fn tell_glazewm(&mut self, command: String, window: Option<u64>) {
+        tracing::debug!("GlazeWM: {command:?} for {window:x?}");
+        match window.filter(|window| !self.has_focus(*window)) {
+            // GlazeWM takes commands for the focused window, and notices a new one a bit later.
+            Some(window) => {
+                actions::focus(window);
+                self.waiting = Some((window, command, Instant::now()));
+            }
+            None => match &self.glazewm {
+                Some(glazewm) => glazewm.send_command(&command),
+                None => tracing::warn!("no GlazeWM to tell {command:?}"),
+            },
+        }
+    }
+
+    /// Whether GlazeWM has this window focused.
+    fn has_focus(&self, handle: u64) -> bool {
+        let monitors = self.sources.snapshot.iter().flat_map(|s| &s.monitors);
+        monitors
+            .flat_map(|m| &m.workspaces)
+            .flat_map(|w| &w.windows)
+            .any(|w| w.handle == handle && w.has_focus)
+    }
+
+    /// Asks Claude, in the conversation that's open or a new one.
+    fn ask(&mut self, question: &str, tx: &mut Tx) {
+        let goes_on = self.mode == Mode::Chat
+            && self
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.turns.last().is_none_or(|t| t.error.is_none()));
+        if !goes_on {
+            self.go(Mode::Chat, tx);
+            let (job, Some(app)) = (self.job, self.window.clone()) else {
+                return;
+            };
+            let tell = move |news| {
+                app.update(move |s: &mut Self, tx| {
+                    if s.job == job {
+                        s.hear(news, tx);
+                    }
+                });
+            };
+            match Chat::start(&files::home(), tell) {
+                Ok(chat) => self.chat = Some(chat),
+                Err(e) => return self.problem = Some(format!("{e:#}")),
+            }
+        }
+        if let Some(chat) = &mut self.chat {
+            chat.ask(question);
+        }
+        self.query.clear();
+        self.search();
+        self.reveal_end(tx);
+    }
+
+    /// Takes news from Claude.
+    fn hear(&mut self, news: News, tx: &mut Tx) {
+        let Some(chat) = &mut self.chat else { return };
+        let was_busy = chat.is_busy();
+        chat.hear(news);
+        if self.mode == Mode::Chat && was_busy {
+            self.search();
+            self.reveal_end(tx);
+        }
+    }
+
+    /// Scrolls to the end of the conversation.
+    fn reveal_end(&self, tx: &mut Tx) {
+        tx.scroll_into_view("chat-end");
+    }
+
+    /// What can be done in the conversation.
+    fn chat_rows(&self) -> Vec<Row> {
+        let query = self.query.text.trim();
+        let last = self.chat.as_ref().and_then(|chat| chat.turns.last());
+        let is_busy = last.is_some_and(|t| !t.is_done);
+        let mut rows = Vec::new();
+        if !query.is_empty() && !is_busy {
+            let title = format!("Ask “{query}”");
+            rows.push(plain(&title, "", glyph::CHAT, Action::Ask(query.into())));
+        }
+        let Some(turn) = last.filter(|t| t.is_done) else {
+            return rows;
+        };
+        match &turn.error {
+            Some(error) => {
+                if chat::is_signed_out(error) {
+                    let action = Action::Terminal(chat::sign_in(), files::home());
+                    let sub = "In a terminal, then ask again";
+                    rows.push(plain("Sign in to Claude", sub, glyph::LOCK, action));
+                }
+                let again = Action::Ask(turn.question.clone());
+                rows.push(plain("Try again", "", glyph::CHAT, again));
+            }
+            None => {
+                let answer = Action::Copy(turn.answer.trim().into());
+                rows.push(plain("Copy answer", "", glyph::COPY, answer));
+            }
+        }
+        let page = format!(
+            "https://claude.ai/new?q={}",
+            actions::encode(&turn.question)
+        );
+        rows.push(plain(
+            "Ask in your browser",
+            "",
+            glyph::WEB,
+            Action::Web(page),
+        ));
+        rows
     }
 
     /// Takes an app's icon as straight RGBA.
@@ -246,6 +511,14 @@ impl Glint {
                     }
                 }
                 self.sources.snapshot = Some(snapshot);
+                if let Some((window, command, since)) = self.waiting.take() {
+                    tracing::debug!("waited {:?} for {window:#x}", since.elapsed());
+                    if self.has_focus(window) {
+                        self.tell_glazewm(command, None);
+                    } else if since.elapsed() < FOLLOW {
+                        self.waiting = Some((window, command, since));
+                    }
+                }
             }
             BridgeEvent::Exiting => self.sources.snapshot = None,
             _ => return,
@@ -255,8 +528,61 @@ impl Glint {
 
     /// Switches what's shown and clears the query.
     fn go(&mut self, mode: Mode, tx: &mut Tx) {
-        self.problem = None;
+        self.job += 1;
+        self.busy = None;
+        self.under.clear();
         self.sources.folder.clear();
+        self.sources.programs.clear();
+        self.sources.packages.clear();
+        self.sources.searched.clear();
+        self.chat = None;
+        self.show(mode, tx);
+    }
+
+    /// Shows a menu, prompt or question over what's there, to come back to it.
+    fn dig(&mut self, mode: Mode, tx: &mut Tx) {
+        let query = match &mode {
+            Mode::Prompt(Prompt::Rename(path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let mut query = TextEdit::new(&*name);
+                // Typing replaces the name but not its extension.
+                let stem = path.file_stem().map_or(0, |s| s.to_string_lossy().len());
+                query.set_selection(0, stem);
+                query
+            }
+            _ => TextEdit::new(""),
+        };
+        self.under.push(Place {
+            mode: std::mem::take(&mut self.mode),
+            query: std::mem::replace(&mut self.query, TextEdit::new("")),
+            picked: self.picked,
+        });
+        self.show(mode, tx);
+        self.query = query;
+        self.query.focused = true;
+        self.search();
+    }
+
+    /// Comes back from the last menu, prompt or question, or from all of them. Returns whether
+    /// there was one.
+    fn surface(&mut self, all: bool, tx: &mut Tx) -> bool {
+        self.under.truncate(if all { 1 } else { usize::MAX });
+        let Some(place) = self.under.pop() else {
+            return false;
+        };
+        self.mode = place.mode;
+        self.query = place.query;
+        self.query.focused = true;
+        self.picked = place.picked;
+        self.search();
+        self.reveal_picked(tx);
+        true
+    }
+
+    /// Shows `mode` with an empty query.
+    fn show(&mut self, mode: Mode, tx: &mut Tx) {
+        self.problem = None;
+        self.notice = None;
         if let Mode::Files(folder) = &mode {
             // shortcut: a slow network drive freezes the launcher while it lists, use a thread if that comes up.
             match files::list(folder) {
@@ -268,12 +594,22 @@ impl Glint {
         self.query.clear();
         self.query.focused = true;
         self.picked = 0;
+        match self.mode {
+            Mode::Programs => self.sources.programs = processes::list(),
+            Mode::Uninstall => self.wait_for("Listing apps…", winget::installed, |s, found| {
+                s.sources.packages = found;
+            }),
+            _ => {}
+        }
         self.search();
         self.reveal_picked(tx);
     }
 
-    /// Goes up a folder, back to the search, or out.
+    /// Goes back from a menu, up a folder, back to the search, or out.
     fn back(&mut self, tx: &mut Tx) {
+        if self.surface(false, tx) {
+            return;
+        }
         match &self.mode {
             Mode::Root => self.hide(),
             // The profile is where browsing starts, so going up from it returns to the search.
@@ -293,6 +629,7 @@ impl Glint {
         if is_drive && PathBuf::from(text).is_dir() {
             return self.go(Mode::Files(PathBuf::from(text)), tx);
         }
+        self.notice = None;
         self.picked = 0;
         self.search();
         self.reveal_picked(tx);
@@ -301,11 +638,14 @@ impl Glint {
     /// Rebuilds the list for the current query.
     fn search(&mut self) {
         self.answer = (self.mode == Mode::Root)
-            .then(|| calc::answer(&self.query.text, calc::today()))
+            .then(|| calc::answer(&self.query.text, &jiff::Zoned::now(), self.rates.as_ref()))
             .flatten();
         self.sections = self
             .sources
             .sections(&self.mode, &self.query.text, self.answer.as_ref());
+        if self.mode == Mode::Chat {
+            self.sections = vec![section("", self.chat_rows())];
+        }
         self.picked = self.picked.min(self.count().saturating_sub(1));
         self.update_preview();
     }
@@ -324,7 +664,7 @@ impl Glint {
                 self.picture = Some(picture(width, height, rgba));
                 return self.preview = Preview::default();
             }
-            Some(Action::Paste(Content::Text(text))) => {
+            Some(Action::Paste(Content::Text(text))) if self.mode.has_preview() => {
                 let (count, lines) = (text.chars().count(), text.lines().count());
                 let meta = format!("Characters: {count}\nLines: {lines}");
                 return self.preview = Preview {
@@ -373,6 +713,16 @@ impl Glint {
             Key::Backspace if self.query.text.is_empty() && self.mode != Mode::Root => {
                 self.back(tx)
             }
+            Key::Command('k') => {
+                if !matches!(
+                    self.mode,
+                    Mode::Menu(_) | Mode::Prompt(_) | Mode::Confirm(..)
+                ) && let Some(row) = self.row()
+                {
+                    let menu = self.sources.menu(row, &self.mode);
+                    self.dig(Mode::Menu(menu), tx);
+                }
+            }
             Key::Enter => {
                 let action = self.row().and_then(|r| {
                     if ev.mods.cmd {
@@ -395,8 +745,69 @@ impl Glint {
         self.remember(&action);
         match action {
             Action::Browse(folder) => return self.go(Mode::Files(folder), tx),
-            Action::Windows => return self.go(Mode::Windows, tx),
-            Action::Clipboard => return self.go(Mode::Clipboard, tx),
+            Action::Show(
+                mode @ (Mode::Prompt(_)
+                | Mode::Confirm(..)
+                | Mode::MoveFile(_)
+                | Mode::MoveWindow(_)),
+            ) => return self.dig(mode, tx),
+            Action::Show(mode) => return self.go(mode, tx),
+            Action::Type(text) => {
+                self.go(Mode::Root, tx);
+                return self.fill(&text);
+            }
+            Action::Cancel => {
+                self.surface(true, tx);
+                return;
+            }
+            Action::Pin(content, is_pinned) => {
+                clipboard::pin(&mut self.sources.clips, &content, is_pinned);
+                self.surface(true, tx);
+                return self.clips_changed();
+            }
+            Action::Forget(content) => {
+                self.sources.clips.retain(|clip| clip.content != content);
+                self.surface(true, tx);
+                return self.clips_changed();
+            }
+            Action::ForgetAll => {
+                self.sources.clips.retain(|clip| clip.is_pinned);
+                self.surface(true, tx);
+                return self.clips_changed();
+            }
+            Action::SaveAlias(name, key) => {
+                self.surface(true, tx);
+                self.add_shortcut("alias", [("key", &key), ("name", &name)]);
+                return self.search();
+            }
+            Action::SaveSnippet(name, text) => {
+                self.surface(true, tx);
+                return self.add_shortcut("snippet", [("name", &name), ("text", &text)]);
+            }
+            Action::Rename(..) | Action::Move(..) | Action::Recycle(_) => {
+                self.surface(true, tx);
+                return self.change_file(action);
+            }
+            Action::Stop(name, ids) => {
+                processes::stop(&name, &ids);
+                self.sources.programs.retain(|p| p.name != name);
+                self.surface(true, tx);
+                return;
+            }
+            Action::FindPackages(query) => {
+                self.sources.packages.clear();
+                self.sources.searched = query.clone();
+                let search = move || winget::search(&query);
+                self.wait_for("Searching…", search, |s, found| {
+                    s.sources.packages = found
+                });
+                return self.search();
+            }
+            Action::FindInstalled(name) => {
+                self.go(Mode::Uninstall, tx);
+                return self.fill(&name);
+            }
+            Action::Ask(question) => return self.ask(&question, tx),
             // Before hiding: only the window in front may pass the focus on.
             Action::Focus(handle) => actions::focus(handle),
             Action::Launch(id) => actions::launch(&id),
@@ -413,11 +824,43 @@ impl Glint {
             }
             // Windows' own snipping overlay. It freezes the screen well after the launcher hides.
             Action::Screenshot => actions::open("ms-screenclip:"),
+            Action::PickColor => self.pick_color(),
+            Action::Close(window) => actions::close(window),
+            Action::Terminal(command, folder) => actions::terminal(&command, &folder),
+            Action::Wm(command, window) => self.tell_glazewm(command, window),
+            Action::Power(args) => actions::power(args),
+            Action::EmptyBin => actions::empty_bin(),
             Action::Lock => actions::lock(),
             Action::Sleep => actions::sleep(),
             Action::Quit => tx.quit(),
         }
         self.hide();
+    }
+
+    /// Types `text` into the search field.
+    fn fill(&mut self, text: &str) {
+        self.query = TextEdit::new(text);
+        self.query.set_caret(text.len());
+        self.query.focused = true;
+        self.search();
+    }
+
+    /// Lets the user pick a colour once the launcher is out of the way, then shows it.
+    fn pick_color(&self) {
+        let Some(app) = self.window.clone() else {
+            return;
+        };
+        thread::spawn(move || {
+            thread::sleep(VANISH);
+            match color::pick() {
+                Ok(Some(color)) => app.update(move |s, tx| {
+                    s.go(Mode::Color(color), tx);
+                    s.open();
+                }),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("couldn't pick a colour: {e:#}"),
+            }
+        });
     }
 
     /// Moves the app behind `action` to the front of the recent ones.
@@ -481,6 +924,21 @@ pub fn app_spec() -> AppSpec<Glint> {
                 )
             }),
             ("windows", |s| scene(s, Mode::Windows, "")),
+            ("emoji", |s| scene(s, Mode::Emoji, "fire")),
+            ("color", |s| scene(s, Mode::Color(0xff8800), "")),
+            ("programs", |s| {
+                scene(s, Mode::Programs, "");
+                s.sources.programs = processes::list();
+                s.search();
+            }),
+            ("workspaces", |s| scene(s, Mode::MoveWindow(None), "")),
+            ("money", |s| scene(s, Mode::Root, "100 usd in myr")),
+            ("menu", |s| {
+                scene(s, Mode::Root, "zen");
+                let menu = s.sources.menu(&s.sections[0].rows[0].clone(), &s.mode);
+                s.mode = Mode::Menu(menu);
+                s.fill("");
+            }),
             ("clipboard", |s| {
                 for text in [
                     "Meeting moved to 3 pm",
@@ -511,6 +969,10 @@ fn scene(s: &mut Glint, mode: Mode, query: &str) {
     drop(bridge);
     s.set_apps(crate::apps::list().unwrap_or_default());
     s.set_files(files::index());
+    s.shortcuts_file = Some(crate::shortcuts_file());
+    s.load_shortcuts();
+    s.sources.workspaces = crate::workspaces();
+    s.rates = crate::world::saved_rates(&crate::rates_file()).0;
     if let Mode::Files(folder) = &mode {
         s.sources.folder = files::list(folder).unwrap_or_default();
     }
@@ -538,7 +1000,7 @@ fn scene(s: &mut Glint, mode: Mode, query: &str) {
 fn view(s: &Glint, cx: &mut Cx<Glint>) -> El {
     let scale = cx.env().scale;
     let mut body = row().h(LIST_H).w_full().child(list(s, scale));
-    if matches!(s.mode, Mode::Files(_) | Mode::Clipboard) && s.row().is_some() {
+    if s.mode.has_preview() && s.row().is_some() {
         body = body.child(preview(s));
     }
     let content = col()
@@ -566,12 +1028,7 @@ fn view(s: &Glint, cx: &mut Cx<Glint>) -> El {
 
 /// The search field, after the current folder or list's name.
 fn search_bar(s: &Glint) -> El {
-    let (name, hint) = match &s.mode {
-        Mode::Root => (None, "Search apps, files, or type a sum"),
-        Mode::Files(folder) => (Some(crumb(folder)), "Filter this folder"),
-        Mode::Windows => (Some("Windows".into()), "Find a window"),
-        Mode::Clipboard => (Some("Clipboard".into()), "Search what you copied"),
-    };
+    let (name, hint) = (s.mode.name(), s.mode.hint());
     let field = text_input(
         &s.query,
         TextStyle::new(18.0, 400.0).family(UI_FONT).lh(26.0),
@@ -632,6 +1089,9 @@ fn list(s: &Glint, scale: f32) -> El {
                 .child(label(&answer.note, 13.0, 400.0, rgb(0xc3cddc))),
         );
     }
+    if let Some(chat) = &s.chat {
+        list = list.child(conversation(&chat.turns));
+    }
     let mut index = 0;
     for section in &s.sections {
         if !section.title.is_empty() {
@@ -649,13 +1109,22 @@ fn list(s: &Glint, scale: f32) -> El {
             index += 1;
         }
     }
-    if index == 0 {
+    if index == 0 && !s.chat.as_ref().is_some_and(Chat::is_busy) {
         let text = match (&s.problem, &s.mode) {
             (Some(problem), _) => problem.as_str(),
-            (_, Mode::Clipboard) if s.sources.clips.is_empty() => {
-                "Nothing copied since Glint started"
+            _ if s.busy.is_some() => s.busy.unwrap_or_default(),
+            (_, Mode::Clipboard) if s.sources.clips.is_empty() => "Nothing copied yet",
+            (_, Mode::Snippets) if s.sources.shortcuts.snippets.is_empty() => {
+                "No snippets yet. Save one from the clipboard history with Ctrl K"
             }
-            (_, Mode::Windows) if s.sources.snapshot.is_none() => "GlazeWM isn't running",
+            (_, Mode::Install) if s.query.text.is_empty() => "Type an app's name, then Enter",
+            (_, Mode::Chat) => "Type a question, then Enter",
+            (_, Mode::Prompt(_)) => "Type it above, then Enter",
+            (_, Mode::Windows | Mode::Workspaces | Mode::MoveWindow(_))
+                if s.sources.snapshot.is_none() =>
+            {
+                "GlazeWM isn't running"
+            }
             _ => "Nothing matches",
         };
         list = list.child(row().key("empty").px(10.0).py(16.0).child(label(
@@ -666,6 +1135,23 @@ fn list(s: &Glint, scale: f32) -> El {
         )));
     }
     list
+}
+
+/// Questions to Claude and the answers so far.
+fn conversation(turns: &[Turn]) -> El {
+    let mut all = col().key("chat").w_full().px(12.0).py(8.0).gap(10.0);
+    for turn in turns {
+        all = all.child(label(&turn.question, 13.0, 600.0, dim()).w_full());
+        if !turn.answer.is_empty() {
+            all = all.child(label(turn.answer.trim(), 14.0, 400.0, ink()).w_full());
+        }
+        if let Some(error) = &turn.error {
+            all = all.child(label(error, 13.0, 400.0, rgb(0xffb4a8)).w_full());
+        } else if !turn.is_done && turn.answer.is_empty() {
+            all = all.child(label("Thinking…", 13.0, 400.0, dim()));
+        }
+    }
+    all.child(el().key("chat-end").h(1.0).w_full())
 }
 
 /// One row.
@@ -713,11 +1199,23 @@ fn row_icon(s: &Glint, icon: &Icon, index: usize) -> El {
                 .center()
                 .child(icon_text(*g, 16.0, rgb(0x8fd3ff)));
         }
+        Icon::Emoji(text) => {
+            return el()
+                .size(SIDE, SIDE)
+                .center()
+                .child(label(*text, 17.0, 400.0, ink()));
+        }
+        Icon::Swatch(color) => return el().size(SIDE, SIDE).radius(5.0).fill(rgb(*color)),
         Icon::App(id) => s.app_icons.get(id),
         Icon::Process(name) => s.window_icons.get(name),
     };
     match picture {
         Some((pixels, letter)) => icons::tile(format!("icon-{index}"), pixels, *letter, SIDE),
+        // Only programs with a window have one.
+        None if matches!(icon, Icon::Process(_)) => el()
+            .size(SIDE, SIDE)
+            .center()
+            .child(icon_text(glyph::APPS, 16.0, rgb(0x8fd3ff))),
         // Icons load in the background; keep their place.
         None => el()
             .size(SIDE, SIDE)
@@ -821,7 +1319,14 @@ fn footer(s: &Glint, scale: f32) -> El {
         }
         strip = strip.child(cell);
     }
-    bar = bar.child(strip);
+    bar = bar.child(match &s.notice {
+        Some(notice) => label(notice, 12.0, 400.0, ink())
+            .key("notice")
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+        None => strip,
+    });
     if let Some(item) = s.row() {
         bar = bar
             .child(label(item.action.label(), 12.0, 400.0, rgb(0xdbe2ec)))
@@ -836,6 +1341,12 @@ fn footer(s: &Glint, scale: f32) -> El {
                 .child(el().w(4.0))
                 .child(label(name, 12.0, 400.0, dim()))
                 .child(keycap("Ctrl Enter"));
+        }
+        if !matches!(s.mode, Mode::Menu(_) | Mode::Prompt(_) | Mode::Confirm(..)) {
+            bar = bar
+                .child(el().w(4.0))
+                .child(label("More", 12.0, 400.0, dim()))
+                .child(keycap("Ctrl K"));
         }
     }
     bar
@@ -962,7 +1473,7 @@ mod tests {
     #[test]
     fn copied_text_lists_with_its_whole_text_beside_it() {
         let mut rt = launcher();
-        rt.update(|s, tx| s.run(Action::Clipboard, tx));
+        rt.update(|s, tx| s.run(Action::Show(Mode::Clipboard), tx));
         rt.frame(0.1);
         assert!(rt.find("empty").is_some());
         rt.update(|s, _| s.add_clip("one\r\ntwo".into()));
@@ -979,7 +1490,7 @@ mod tests {
     #[test]
     fn a_copied_image_shows_as_a_picture() {
         let mut rt = launcher();
-        rt.update(|s, tx| s.run(Action::Clipboard, tx));
+        rt.update(|s, tx| s.run(Action::Show(Mode::Clipboard), tx));
         let image = clipboard::Picture::new(30, 20, vec![200; 30 * 20 * 4]).unwrap();
         rt.update(|s, _| s.add_clip(Content::Image(image.into())));
         type_text(&mut rt, "screenshot");
@@ -988,6 +1499,67 @@ mod tests {
         rt.update(|s, _| s.add_clip("text about a screenshot".into()));
         rt.frame(0.1);
         assert!(rt.state.picture.is_none(), "the picture goes with its row");
+    }
+
+    #[test]
+    fn a_menu_leads_to_a_prompt_and_back() {
+        let mut rt = launcher();
+        type_text(&mut rt, "claude.md");
+        let ctrl_k = |rt: &mut Runtime<Glint>| press(rt, Key::Command('k'), true);
+        ctrl_k(&mut rt);
+        type_text(&mut rt, "rename");
+        press(&mut rt, Key::Enter, false);
+        assert!(matches!(rt.state.mode, Mode::Prompt(Prompt::Rename(_))));
+        assert_eq!(rt.state.query.text, "CLAUDE.md");
+        type_text(&mut rt, "notes");
+        assert_eq!(rt.state.query.text, "notes.md", "the extension stays");
+        let Some(Action::Rename(_, name)) = rt.state.row().map(|r| r.action.clone()) else {
+            panic!("no rename");
+        };
+        assert_eq!(name, "notes.md");
+        press(&mut rt, Key::Escape, false);
+        assert!(matches!(rt.state.mode, Mode::Menu(_)));
+        press(&mut rt, Key::Escape, false);
+        assert_eq!(rt.state.mode, Mode::Root);
+        assert_eq!(rt.state.query.text, "claude.md");
+        assert_eq!(rt.state.row().unwrap().title, "CLAUDE.md");
+    }
+
+    #[test]
+    fn copies_are_pinned_saved_and_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = launcher();
+        rt.state.shortcuts_file = Some(dir.path().join("glint.toml"));
+        let (save, saved) = std::sync::mpsc::channel();
+        rt.state.save_clips = Some(save);
+        rt.update(|s, tx| s.run(Action::Show(Mode::Clipboard), tx));
+        rt.update(|s, _| s.add_clip("one".into()));
+        rt.update(|s, _| s.add_clip("two".into()));
+        let pick = |rt: &mut Runtime<Glint>, action: &str| {
+            press(rt, Key::Command('k'), true);
+            type_text(rt, action);
+            press(rt, Key::Enter, false);
+        };
+        press(&mut rt, Key::Down, false);
+        pick(&mut rt, "pin");
+        assert_eq!(rt.state.mode, Mode::Clipboard);
+        assert_eq!(rt.state.sections[0].title, "Pinned");
+        assert_eq!(rt.state.sections[0].rows[0].title, "one");
+
+        rt.state.picked = 1;
+        pick(&mut rt, "snippet");
+        type_text(&mut rt, "Second");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.sources.shortcuts.snippets[0].text, "two");
+
+        rt.update(|s, tx| s.go(Mode::Root, tx));
+        type_text(&mut rt, "forget");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.sources.clips.len(), 2, "it asks first");
+        press(&mut rt, Key::Enter, false);
+        let last = saved.try_iter().last().unwrap();
+        assert_eq!(last.len(), 1);
+        assert!(last[0].is_pinned);
     }
 
     #[test]

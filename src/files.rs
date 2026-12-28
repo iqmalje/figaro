@@ -195,7 +195,7 @@ pub fn excerpt(text: &str) -> String {
 }
 
 /// A file size in the largest unit that keeps it at 1 or more.
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     let mut value = bytes as f64;
     for unit in ["bytes", "KB", "MB"] {
         if value < 1024.0 {

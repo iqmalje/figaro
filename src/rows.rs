@@ -9,8 +9,13 @@ use crate::actions::{Action, encode};
 use crate::apps::App;
 use crate::calc::Answer;
 use crate::clipboard::{Clip, Content};
+use crate::color;
 use crate::files::Entry;
-use crate::search::{best, score, tier};
+use crate::processes::Program;
+use crate::search::{best, loose, score, tier};
+use crate::settings;
+use crate::shortcuts::{Link, Shortcuts};
+use crate::winget::Package;
 
 /// Rows shown for one folder. Typing filters the whole folder, so nothing is out of reach.
 const MAX_LISTED: usize = 200;
@@ -18,6 +23,9 @@ const MAX_LISTED: usize = 200;
 const MAX_HITS: usize = 5;
 /// Apps shown before anything is typed.
 const RECENT: usize = 4;
+
+/// Scores a lowercase query against a lowercase name.
+type Matcher = fn(&str, &str) -> Option<i32>;
 
 /// Glyphs in Segoe Fluent Icons, which ships with Windows 11.
 pub mod glyph {
@@ -32,6 +40,21 @@ pub mod glyph {
     pub const CHAT: char = '\u{E8BD}';
     pub const LOCK: char = '\u{E72E}';
     pub const SLEEP: char = '\u{E708}';
+    pub const POWER: char = '\u{E7E8}';
+    pub const SETTINGS: char = '\u{E713}';
+    pub const TERMINAL: char = '\u{E756}';
+    pub const LINK: char = '\u{E71B}';
+    pub const NOTE: char = '\u{E70B}';
+    pub const PIN: char = '\u{E718}';
+    pub const DELETE: char = '\u{E74D}';
+    pub const RENAME: char = '\u{E8AC}';
+    pub const MOVE: char = '\u{E8DE}';
+    pub const EMOJI: char = '\u{E76E}';
+    pub const COLOR: char = '\u{E790}';
+    pub const APPS: char = '\u{E71D}';
+    pub const DOWNLOAD: char = '\u{E896}';
+    pub const LAYOUT: char = '\u{E8A9}';
+    pub const WARNING: char = '\u{E7BA}';
     pub const QUIT: char = '\u{E711}';
 }
 
@@ -47,6 +70,93 @@ pub enum Mode {
     Windows,
     /// Copied text and images, newest first.
     Clipboard,
+    Snippets,
+    Emoji,
+    /// A picked colour, `0xRRGGBB`, to copy.
+    Color(u32),
+    /// Running programs, to stop one.
+    Programs,
+    /// Apps to install.
+    Install,
+    /// Installed apps, to remove one.
+    Uninstall,
+    /// Workspaces to go to.
+    Workspaces,
+    /// Workspaces to move a window to, or the focused one.
+    MoveWindow(Option<u64>),
+    /// Folders to move this file or folder to.
+    MoveFile(PathBuf),
+    /// What else can be done with a row.
+    Menu(Vec<Row>),
+    /// Text to type for something.
+    Prompt(Prompt),
+    /// Whether to go ahead: the question, and the action.
+    Confirm(String, Box<Action>),
+    /// A conversation with Claude.
+    Chat,
+}
+
+/// What typed text is for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Prompt {
+    /// A new name for a file or folder.
+    Rename(PathBuf),
+    /// A short name for the app or command with this name.
+    Alias(String),
+    /// A name for this text as a snippet.
+    Snippet(String),
+}
+
+impl Mode {
+    /// What it's called beside the search field.
+    pub fn name(&self) -> Option<String> {
+        let name = match self {
+            Self::Root => return None,
+            Self::Files(folder) => return Some(crumb(folder)),
+            Self::Windows => "Windows",
+            Self::Clipboard => "Clipboard",
+            Self::Snippets => "Snippets",
+            Self::Emoji => "Emoji",
+            Self::Color(_) => "Color",
+            Self::Programs => "Stop a program",
+            Self::Install => "Install",
+            Self::Uninstall => "Uninstall",
+            Self::Workspaces => "Go to workspace",
+            Self::MoveWindow(_) => "Move window to",
+            Self::MoveFile(_) => "Move to",
+            Self::Menu(_) => "Actions",
+            Self::Prompt(Prompt::Rename(_)) => "Rename",
+            Self::Prompt(Prompt::Alias(_)) => "Alias",
+            Self::Prompt(Prompt::Snippet(_)) => "New snippet",
+            Self::Confirm(..) => "Are you sure?",
+            Self::Chat => "Claude",
+        };
+        Some(name.into())
+    }
+
+    /// Whether the picked row's contents show beside the list.
+    pub fn has_preview(&self) -> bool {
+        matches!(self, Self::Files(_) | Self::Clipboard | Self::Snippets)
+    }
+
+    /// What to type, shown while nothing is.
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Self::Root => "Search apps, files, or type a sum",
+            Self::Files(_) => "Filter this folder",
+            Self::Windows => "Find a window",
+            Self::Clipboard => "Search what you copied",
+            Self::Snippets => "Find a snippet",
+            Self::Emoji => "Search emoji",
+            Self::Install => "Name of an app",
+            Self::MoveFile(_) => "Find a folder",
+            Self::Prompt(Prompt::Rename(_)) => "New name",
+            Self::Prompt(Prompt::Alias(_)) => "Short name, such as z",
+            Self::Prompt(Prompt::Snippet(_)) => "Name to find it by",
+            Self::Chat => "Ask Claude",
+            _ => "Type to filter",
+        }
+    }
 }
 
 /// The picture beside a row.
@@ -57,6 +167,9 @@ pub enum Icon {
     /// A running app's, by process name.
     Process(String),
     Glyph(char),
+    Emoji(&'static str),
+    /// A colour, `0xRRGGBB`.
+    Swatch(u32),
 }
 
 /// One pickable line.
@@ -94,6 +207,17 @@ pub struct Sources {
     /// Copied text and images, newest first.
     pub clips: Vec<Clip>,
     pub snapshot: Option<Snapshot>,
+    /// Every workspace in GlazeWM's config, as name and label.
+    pub workspaces: Vec<(String, String)>,
+    pub shortcuts: Shortcuts,
+    /// What's wrong with the shortcuts file.
+    pub mistake: Option<String>,
+    /// Running programs, while they're listed.
+    pub programs: Vec<Program>,
+    /// Apps to install or uninstall, while they're listed.
+    pub packages: Vec<Package>,
+    /// What `packages` was searched for.
+    pub searched: String,
 }
 
 impl Sources {
@@ -104,7 +228,32 @@ impl Sources {
         let mut sections = match mode {
             Mode::Files(_) => vec![self.folder(&lower)],
             Mode::Windows => self.windows(&lower),
-            Mode::Clipboard => vec![self.clipboard(&lower)],
+            Mode::Clipboard => self.clipboard(&lower),
+            Mode::Snippets => vec![section("", self.snippets(&lower, usize::MAX))],
+            Mode::Emoji => vec![section("", emoji(&lower))],
+            Mode::Color(color) => vec![section("Copy as", colors(*color))],
+            Mode::Programs => vec![section("Largest first", self.programs(&lower))],
+            Mode::Install => self.install(query),
+            Mode::Uninstall => vec![section("", self.uninstall(&lower))],
+            Mode::Workspaces => vec![section("", self.workspaces(&lower, None))],
+            Mode::MoveWindow(window) => vec![section("", self.workspaces(&lower, Some(*window)))],
+            Mode::MoveFile(path) => vec![section("", self.folders(&lower, path))],
+            Mode::Menu(rows) => {
+                let rows = rows
+                    .iter()
+                    .filter(|r| r.title.to_lowercase().contains(&lower));
+                vec![section("", rows.cloned().collect())]
+            }
+            Mode::Prompt(prompt) => vec![section("", prompted(prompt, query))],
+            Mode::Confirm(question, action) => vec![section(
+                question,
+                vec![
+                    plain("Yes, go ahead", "", glyph::WARNING, (**action).clone()),
+                    plain("Cancel", "", glyph::QUIT, Action::Cancel),
+                ],
+            )],
+            // Its rows depend on the conversation, which the UI has.
+            Mode::Chat => Vec::new(),
             Mode::Root if query.is_empty() => vec![
                 section(
                     "Recent",
@@ -115,41 +264,308 @@ impl Sources {
                 ),
                 section("Commands", commands().into_iter().take(4).collect()),
             ],
+            Mode::Root if query.starts_with('>') => {
+                let command = query[1..].trim();
+                let run = Action::Terminal(command.into(), crate::files::home());
+                let (title, sub) = match command {
+                    "" => ("Open a terminal", "Or type a command after >"),
+                    _ => (command, "Runs in a terminal"),
+                };
+                vec![section(
+                    "Run",
+                    vec![plain(title, sub, glyph::TERMINAL, run)],
+                )]
+            }
             Mode::Root => match answer {
                 Some(answer) => vec![
                     section("Copy as", answer.copies.iter().map(copy).collect()),
                     section("Or", ask(query)),
                 ],
-                None => {
-                    let title_score = |r: &Row| score(&lower, &r.title.to_lowercase());
-                    let commands = best(&commands(), 3, title_score)
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    let mut found = vec![
-                        section("Apps", self.app_hits(&lower)),
-                        section("Commands", commands),
-                    ];
-                    // A command that starts with the query beats an app that merely contains it.
-                    found.sort_by_key(|s| Reverse(s.rows.first().and_then(title_score).map(tier)));
-                    found.push(section(
-                        "Files and folders",
-                        best(&self.files, MAX_HITS, |f| score(&lower, &f.search))
-                            .into_iter()
-                            .map(|f| file(f, true))
-                            .collect(),
-                    ));
-                    found.push(section(&format!("Use “{query}” with"), ask(query)));
-                    found
-                }
+                None => self.everything(query, &lower),
             },
         };
         sections.retain(|s| !s.rows.is_empty());
         sections
     }
 
+    /// What matches `query` everywhere, with `lower` its lowercase.
+    fn everything(&self, query: &str, lower: &str) -> Vec<Section> {
+        let hits = |matcher| {
+            [
+                section("Apps", self.app_hits(lower, matcher)),
+                section("Commands", self.command_hits(lower, matcher)),
+            ]
+        };
+        let mut found = Vec::from(hits(score));
+        // Guess at typing mistakes only when nothing is really called that.
+        if found.iter().all(|s| s.rows.is_empty()) {
+            found = hits(loose).into();
+        }
+        // A command that starts with the query beats an app that merely contains it.
+        let first = |s: &Section| self.rate(lower, &s.rows.first()?.title, loose);
+        found.sort_by_key(|s| Reverse(first(s).map(tier)));
+        found.insert(0, section("Quicklink", self.link_search(query)));
+        found.push(section("Snippets", self.snippets(lower, 2)));
+        found.push(section(
+            "Files and folders",
+            best(&self.files, MAX_HITS, |f| score(lower, &f.search))
+                .into_iter()
+                .map(|f| file(f, true))
+                .collect(),
+        ));
+        found.push(section(&format!("Use “{query}” with"), ask(query)));
+        found
+    }
+
+    /// How well `query` matches an app or command's `name`, by `matcher`. An alias beats
+    /// everything.
+    fn rate(&self, query: &str, name: &str, matcher: Matcher) -> Option<i32> {
+        if self.shortcuts.is_alias(query, name) {
+            return Some(2000);
+        }
+        matcher(query, &name.to_lowercase())
+    }
+
+    /// The best commands, quicklinks and settings pages for `query`.
+    fn command_hits(&self, query: &str, matcher: Matcher) -> Vec<Row> {
+        let mut all = commands();
+        all.extend(self.shortcuts.links.iter().map(link));
+        all.extend(settings::PAGES.iter().map(|(name, page)| {
+            let page = Action::Web(format!("ms-settings:{page}"));
+            plain(name, "Windows settings", glyph::SETTINGS, page)
+        }));
+        if self.mistake.is_some() {
+            all.push(edit_shortcuts());
+        }
+        let hits = best(&all, MAX_HITS, |r| self.rate(query, &r.title, matcher));
+        hits.into_iter().cloned().collect()
+    }
+
+    /// The quicklink that `query` starts with the key of, searching for the rest.
+    fn link_search(&self, query: &str) -> Vec<Row> {
+        let found = query.split_once(' ').and_then(|(key, rest)| {
+            let mut links = self.shortcuts.links.iter().filter(|l| l.is_search());
+            let link = links.find(|l| l.key.eq_ignore_ascii_case(key))?;
+            let target = Action::Web(link.target(rest.trim()));
+            Some(plain(&link.name, rest.trim(), glyph::LINK, target))
+        });
+        found.into_iter().collect()
+    }
+
+    /// The best `limit` snippets for `query`, or all of them for an empty one.
+    fn snippets(&self, query: &str, limit: usize) -> Vec<Row> {
+        let hits = best(&self.shortcuts.snippets, limit, |s| {
+            if query.is_empty() {
+                return Some(0);
+            }
+            score(query, &s.name.to_lowercase())
+        });
+        hits.into_iter()
+            .map(|s| {
+                let text = Content::from(s.text.as_str());
+                let line = s.text.lines().next().unwrap_or_default();
+                Row {
+                    other: Some(Action::Copy(text.clone())),
+                    ..plain(&s.name, line, glyph::NOTE, Action::Paste(text))
+                }
+            })
+            .collect()
+    }
+
+    /// Running programs that match `query`.
+    fn programs(&self, query: &str) -> Vec<Row> {
+        let hits = self.programs.iter();
+        hits.filter(|p| p.name.to_lowercase().contains(query))
+            .map(|p| {
+                let name = p.name.strip_suffix(".exe").unwrap_or(&p.name);
+                let count = match p.ids.len() {
+                    1 => String::new(),
+                    n => format!("{n} processes"),
+                };
+                let question = format!("Stop {name}? Anything unsaved in it is lost");
+                Row {
+                    tag: crate::files::size(p.memory),
+                    icon: Icon::Process(name.into()),
+                    ..plain(
+                        name,
+                        &count,
+                        glyph::APPS,
+                        confirm(question, Action::Stop(p.name.clone(), p.ids.clone())),
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// Apps found to install, after a row that looks for `query`.
+    fn install(&self, query: &str) -> Vec<Section> {
+        let mut search = Vec::new();
+        if !query.is_empty() && query != self.searched {
+            let title = format!("Search for “{query}”");
+            let find = Action::FindPackages(query.into());
+            search.push(plain(&title, "winget", glyph::SEARCH, find));
+        }
+        let found = self.packages.iter().map(|p| Row {
+            tag: p.version.clone(),
+            ..plain(
+                &p.name,
+                &p.id,
+                glyph::DOWNLOAD,
+                Action::Terminal(p.install(), crate::files::home()),
+            )
+        });
+        vec![
+            section("", search),
+            section("Enter installs it in a terminal", found.collect()),
+        ]
+    }
+
+    /// Installed apps that match `query`.
+    fn uninstall(&self, query: &str) -> Vec<Row> {
+        let hits = self.packages.iter();
+        hits.filter(|p| p.name.to_lowercase().contains(query))
+            .map(|p| {
+                let remove = Action::Terminal(p.uninstall(), crate::files::home());
+                let ask = confirm(format!("Uninstall {}?", p.name), remove);
+                Row {
+                    tag: p.version.clone(),
+                    ..plain(&p.name, "", glyph::DELETE, ask)
+                }
+            })
+            .collect()
+    }
+
+    /// Workspaces that match `query`: to go to, or to move a window to.
+    fn workspaces(&self, query: &str, moved: Option<Option<u64>>) -> Vec<Row> {
+        let active = || {
+            let monitors = self.snapshot.iter().flat_map(|s| &s.monitors);
+            monitors.flat_map(|m| &m.workspaces)
+        };
+        let row = |(name, label): &(String, String)| {
+            let count = active()
+                .find(|w| w.name == *name)
+                .map_or(0, |w| w.windows.len());
+            let sub = match count {
+                0 => String::new(),
+                1 => "1 window".into(),
+                n => format!("{n} windows"),
+            };
+            let action = match moved {
+                Some(window) => Action::Wm(format!("move --workspace {name}"), window),
+                None => Action::Wm(format!("focus --workspace {name}"), None),
+            };
+            plain(label, &sub, glyph::LAYOUT, action)
+        };
+        let mut all = self.workspaces.clone();
+        // Without a readable config there are still the ones in use.
+        for workspace in active() {
+            if !all.iter().any(|(name, _)| *name == workspace.name) {
+                all.push((workspace.name.clone(), workspace.label().into()));
+            }
+        }
+        // GlazeWM splits commands at spaces, so it can't be told such a name.
+        all.retain(|(name, _)| !name.contains(' '));
+        if query.is_empty() {
+            return all.iter().map(row).collect();
+        }
+        let hits = best(&all, MAX_LISTED, |(_, label)| {
+            score(query, &label.to_lowercase())
+        });
+        hits.into_iter().map(row).collect()
+    }
+
+    /// Folders that match `query`, to move `path` into.
+    fn folders(&self, query: &str, path: &Path) -> Vec<Row> {
+        let is_target = |f: &&Entry| {
+            f.is_dir && !f.path.starts_with(path) && Some(f.path.as_path()) != path.parent()
+        };
+        let folders: Vec<&Entry> = self.files.iter().filter(is_target).collect();
+        let hits = best(&folders, 50, |f| {
+            if query.is_empty() {
+                return Some(0);
+            }
+            score(query, &f.search)
+        });
+        hits.into_iter()
+            .map(|f| {
+                let into = Action::Move(path.into(), f.path.clone());
+                Row {
+                    action: into,
+                    other: None,
+                    ..file(f, true)
+                }
+            })
+            .collect()
+    }
+
+    /// Everything that can be done with `row`, which `mode` shows.
+    pub fn menu(&self, row: &Row, mode: &Mode) -> Vec<Row> {
+        let item = |icon, action: Action| plain(action.label(), "", icon, action);
+        let mut menu = vec![item(glyph::APPS, row.action.clone())];
+        if let Some(other) = &row.other {
+            menu.push(match other {
+                Action::Launch(_) => plain("New window", "", glyph::APPS, other.clone()),
+                _ => item(glyph::APPS, other.clone()),
+            });
+        }
+        match &row.action {
+            Action::Browse(path) | Action::Open(path) => {
+                let folder = match &row.action {
+                    Action::Browse(_) => path.clone(),
+                    _ => path.parent().map(PathBuf::from).unwrap_or_default(),
+                };
+                let text = path.to_string_lossy();
+                let copy = Action::Copy((&*text).into());
+                let rename = Action::Show(Mode::Prompt(Prompt::Rename(path.clone())));
+                let into = Action::Show(Mode::MoveFile(path.clone()));
+                menu.extend([
+                    plain("Copy path", "", glyph::COPY, copy),
+                    plain("Rename…", "", glyph::RENAME, rename),
+                    plain("Move to…", "", glyph::MOVE, into),
+                    plain(
+                        "Open in terminal",
+                        "",
+                        glyph::TERMINAL,
+                        Action::Terminal(String::new(), folder),
+                    ),
+                    item(glyph::DELETE, Action::Recycle(path.clone())),
+                ]);
+            }
+            Action::Focus(window) => {
+                let to = Action::Show(Mode::MoveWindow(Some(*window)));
+                menu.extend([
+                    plain("Move to workspace…", "", glyph::LAYOUT, to),
+                    item(glyph::QUIT, Action::Close(*window)),
+                ]);
+            }
+            Action::Paste(content) if *mode == Mode::Clipboard => {
+                let is_pinned = self
+                    .clips
+                    .iter()
+                    .any(|c| c.content == *content && c.is_pinned);
+                menu.push(item(glyph::PIN, Action::Pin(content.clone(), !is_pinned)));
+                if let Content::Text(text) = content {
+                    let name = Action::Show(Mode::Prompt(Prompt::Snippet(text.to_string())));
+                    menu.push(plain("Save as snippet…", "", glyph::NOTE, name));
+                }
+                menu.push(item(glyph::DELETE, Action::Forget(content.clone())));
+            }
+            _ => {}
+        }
+        let is_app = matches!(row.icon, Icon::App(_));
+        if is_app || commands().iter().any(|c| c.title == row.title) {
+            let alias = Action::Show(Mode::Prompt(Prompt::Alias(row.title.clone())));
+            menu.push(plain("Set alias…", "", glyph::RENAME, alias));
+        }
+        if is_app {
+            let find = Action::FindInstalled(row.title.clone());
+            menu.push(plain("Uninstall…", "", glyph::DELETE, find));
+        }
+        menu
+    }
+
     /// The best apps for `query`, preferring open and recently used ones among similar names.
-    fn app_hits(&self, query: &str) -> Vec<Row> {
+    fn app_hits(&self, query: &str, matcher: Matcher) -> Vec<Row> {
         let hits = best(&self.apps, MAX_HITS, |app| {
             let recent = self
                 .recent
@@ -161,7 +577,7 @@ impl Sources {
             } else {
                 0
             };
-            Some(score(query, &app.search)? + recent + open)
+            Some(self.rate(query, &app.name, matcher)? + recent + open)
         });
         hits.into_iter().map(|a| self.app(a)).collect()
     }
@@ -237,14 +653,23 @@ impl Sources {
         )
     }
 
-    /// Copies that have every word of `query`.
-    fn clipboard(&self, query: &str) -> Section {
+    /// Copies that have every word of `query`, pinned ones first.
+    fn clipboard(&self, query: &str) -> Vec<Section> {
         let has = |clip: &&Clip| {
             query
                 .split_whitespace()
                 .all(|word| clip.search.contains(word))
         };
-        section("", self.clips.iter().filter(has).map(clip).collect())
+        let (pinned, recent): (Vec<_>, Vec<_>) = self
+            .clips
+            .iter()
+            .filter(has)
+            .partition(|clip| clip.is_pinned);
+        let title = if pinned.is_empty() { "" } else { "Recent" };
+        vec![
+            section("Pinned", pinned.into_iter().map(clip).collect()),
+            section(title, recent.into_iter().map(clip).collect()),
+        ]
     }
 
     /// Windows that match `query`, grouped by workspace.
@@ -284,7 +709,7 @@ impl Sources {
 }
 
 /// A titled group.
-fn section(title: &str, rows: Vec<Row>) -> Section {
+pub fn section(title: &str, rows: Vec<Row>) -> Section {
     Section {
         title: title.into(),
         rows,
@@ -292,7 +717,7 @@ fn section(title: &str, rows: Vec<Row>) -> Section {
 }
 
 /// A row without a tag or second action.
-fn plain(title: &str, sub: &str, icon: char, action: Action) -> Row {
+pub fn plain(title: &str, sub: &str, icon: char, action: Action) -> Row {
     Row {
         title: title.into(),
         sub: sub.into(),
@@ -316,13 +741,13 @@ fn commands() -> Vec<Row> {
             "Switch window",
             "Every window, by workspace",
             glyph::WINDOWS,
-            Action::Windows,
+            Action::Show(Mode::Windows),
         ),
         plain(
             "Clipboard history",
             "Text and images you copied",
             glyph::COPY,
-            Action::Clipboard,
+            Action::Show(Mode::Clipboard),
         ),
         plain(
             "Take screenshot",
@@ -332,12 +757,86 @@ fn commands() -> Vec<Row> {
         ),
         plain(
             "Ask Claude",
-            "Opens claude.ai in your browser",
+            "Answers here",
             glyph::CHAT,
-            Action::Web("https://claude.ai/new".into()),
+            Action::Show(Mode::Chat),
         ),
+        plain(
+            "Snippets",
+            "Text you saved to paste",
+            glyph::NOTE,
+            Action::Show(Mode::Snippets),
+        ),
+        plain(
+            "Emoji",
+            "Find one to paste",
+            glyph::EMOJI,
+            Action::Show(Mode::Emoji),
+        ),
+        plain(
+            "Pick a color",
+            "From anywhere on the screen",
+            glyph::COLOR,
+            Action::PickColor,
+        ),
+        plain(
+            "Install an app",
+            "With winget",
+            glyph::DOWNLOAD,
+            Action::Show(Mode::Install),
+        ),
+        plain(
+            "Uninstall an app",
+            "",
+            glyph::DELETE,
+            Action::Show(Mode::Uninstall),
+        ),
+        plain(
+            "Stop a program",
+            "Kills it, for when it hangs",
+            glyph::QUIT,
+            Action::Show(Mode::Programs),
+        ),
+        edit_shortcuts(),
+        plain(
+            "Forget copied items",
+            "Clears the clipboard history, except pinned",
+            glyph::DELETE,
+            confirm(
+                "Forget every copy that isn't pinned?".into(),
+                Action::ForgetAll,
+            ),
+        ),
+        window(
+            "Move window to workspace",
+            Action::Show(Mode::MoveWindow(None)),
+        ),
+        window("Go to workspace", Action::Show(Mode::Workspaces)),
+        wm("Float or tile window", "toggle-floating --centered"),
+        wm("Fullscreen window", "toggle-fullscreen"),
+        wm("Minimize window", "toggle-minimized"),
+        wm("Close window", "close"),
+        wm("Tiles layout", "set-tiling-layout tiles"),
+        wm("Accordion layout", "set-tiling-layout accordion"),
+        wm("Switch tiling direction", "toggle-tiling-direction"),
+        wm("Reload GlazeWM config", "wm-reload-config"),
+        wm("Redraw windows", "wm-redraw"),
+        wm("Pause or resume GlazeWM", "wm-toggle-pause"),
         plain("Lock screen", "", glyph::LOCK, Action::Lock),
         plain("Sleep", "Puts the PC to sleep", glyph::SLEEP, Action::Sleep),
+        power("Restart", "Restart now? Open apps are closed", "/r /t 0"),
+        power(
+            "Shut down",
+            "Shut down now? Open apps are closed",
+            "/s /t 0",
+        ),
+        power("Sign out", "Sign out now? Open apps are closed", "/l"),
+        plain(
+            "Empty Recycle Bin",
+            "Windows asks first",
+            glyph::DELETE,
+            Action::EmptyBin,
+        ),
         plain(
             "Quit Glint",
             "Closes the launcher until you start it again",
@@ -347,15 +846,119 @@ fn commands() -> Vec<Row> {
     ]
 }
 
+/// A command about windows.
+fn window(title: &str, action: Action) -> Row {
+    plain(title, "GlazeWM", glyph::LAYOUT, action)
+}
+
+/// A GlazeWM command for the focused window or workspace.
+fn wm(title: &str, command: &str) -> Row {
+    window(title, Action::Wm(command.into(), None))
+}
+
+/// A way to end the session, which asks first.
+fn power(title: &str, question: &str, args: &'static str) -> Row {
+    let action = confirm(question.into(), Action::Power(args));
+    plain(title, "", glyph::POWER, action)
+}
+
+/// Opens the user's shortcuts file.
+fn edit_shortcuts() -> Row {
+    plain(
+        "Edit shortcuts",
+        "Quicklinks, aliases and snippets",
+        glyph::LINK,
+        Action::Open(crate::shortcuts_file()),
+    )
+}
+
+/// Asks `question` before doing `action`.
+fn confirm(question: String, action: Action) -> Action {
+    Action::Show(Mode::Confirm(question, action.into()))
+}
+
+/// A quicklink's row. One that searches first asks what for.
+fn link(link: &Link) -> Row {
+    let (sub, action) = if link.is_search() {
+        let start = format!("{} ", link.key);
+        (format!("Type {start}and what to find"), Action::Type(start))
+    } else {
+        ("Quicklink".into(), Action::Web(link.open.clone()))
+    };
+    plain(&link.name, &sub, glyph::LINK, action)
+}
+
+/// Emoji whose name or short code matches `query`, best first.
+fn emoji(query: &str) -> Vec<Row> {
+    let all: Vec<_> = emojis::iter().collect();
+    let hits = best(&all, MAX_LISTED, |e| {
+        if query.is_empty() {
+            return Some(0);
+        }
+        let codes = e.shortcodes().map(|code| code.replace('_', " "));
+        codes
+            .chain([e.name().to_lowercase()])
+            .filter_map(|name| score(query, &name))
+            .max()
+    });
+    hits.into_iter()
+        .map(|e| {
+            let text = Content::from(e.as_str());
+            Row {
+                icon: Icon::Emoji(e.as_str()),
+                other: Some(Action::Copy(text.clone())),
+                ..plain(e.name(), "", glyph::EMOJI, Action::Paste(text))
+            }
+        })
+        .collect()
+}
+
+/// Ways to write a colour.
+fn colors(color: u32) -> Vec<Row> {
+    [color::hex(color), color::rgb(color), color::hsl(color)]
+        .iter()
+        .map(|text| Row {
+            icon: Icon::Swatch(color),
+            ..plain(text, "", glyph::COLOR, Action::Copy(text.as_str().into()))
+        })
+        .collect()
+}
+
+/// What `text` does once it's typed for `prompt`.
+fn prompted(prompt: &Prompt, text: &str) -> Vec<Row> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let row = match prompt {
+        Prompt::Rename(path) => {
+            let title = format!("Rename to “{text}”");
+            let action = Action::Rename(path.clone(), text.into());
+            plain(&title, &crumb(path), glyph::RENAME, action)
+        }
+        Prompt::Alias(name) => {
+            let title = format!("“{text}” finds {name}");
+            let action = Action::SaveAlias(name.clone(), text.into());
+            plain(&title, "", glyph::RENAME, action)
+        }
+        Prompt::Snippet(snippet) => {
+            let title = format!("Save as “{text}”");
+            let line = snippet.lines().next().unwrap_or_default();
+            let action = Action::SaveSnippet(text.into(), snippet.clone());
+            plain(&title, line, glyph::NOTE, action)
+        }
+    };
+    vec![row]
+}
+
 /// Ways to send `query` elsewhere.
 fn ask(query: &str) -> Vec<Row> {
     let q = encode(query);
     vec![
         plain(
             "Ask Claude",
-            "In your browser",
+            "Answers here",
             glyph::CHAT,
-            Action::Web(format!("https://claude.ai/new?q={q}")),
+            Action::Ask(query.into()),
         ),
         plain(
             "Search the web",
@@ -500,7 +1103,15 @@ pub mod tests {
             titles(&sections),
             [
                 ("Apps", vec!["Claude", "Clipchamp"]),
-                ("Commands", vec!["Clipboard history", "Ask Claude"]),
+                (
+                    "Commands",
+                    vec![
+                        "Close window",
+                        "Clipboard history",
+                        "Ask Claude",
+                        "Empty Recycle Bin"
+                    ]
+                ),
                 ("Files and folders", vec!["CLAUDE.md"]),
                 ("Use “cl” with", vec!["Ask Claude", "Search the web"]),
             ]
@@ -565,13 +1176,124 @@ pub mod tests {
             ..Default::default()
         };
         for query in [
-            "lock", "cache", "data", "log", "sleep", "shot", "set", "clip", "read",
+            "lock",
+            "data",
+            "sleep",
+            "set",
+            "clip",
+            "calude",
+            "blue",
+            "wifi",
+            "resolution",
+            "restart",
+            "float",
+            "uninstall",
+            "chrme",
+            "dark",
+            "volume",
+            "update",
         ] {
-            println!(
-                "{query}: {:?}",
-                titles(&sources.sections(&Mode::Root, query, None))
-            );
+            let start = std::time::Instant::now();
+            let sections = sources.sections(&Mode::Root, query, None);
+            println!("{query} ({:?}): {:?}", start.elapsed(), titles(&sections));
         }
+    }
+
+    /// The first row for `query` in `mode`.
+    fn first(sources: &Sources, mode: &Mode, query: &str) -> Row {
+        sources.sections(mode, query, None)[0].rows[0].clone()
+    }
+
+    #[test]
+    fn shortcuts_and_mistyped_names_are_found() {
+        let mut sources = sources();
+        let text = |s: &str| s.to_string();
+        sources.shortcuts = Shortcuts {
+            links: vec![Link {
+                key: text("gh"),
+                name: text("GitHub"),
+                open: text("https://github.com/search?q={query}"),
+            }],
+            aliases: vec![crate::shortcuts::Alias {
+                key: text("c"),
+                name: text("Sleep"),
+            }],
+            snippets: vec![crate::shortcuts::Snippet {
+                name: text("Sign-off"),
+                text: text("Best"),
+            }],
+        };
+        let root = |query| first(&sources, &Mode::Root, query);
+        assert_eq!(
+            root("gh rune ui").action,
+            Action::Web("https://github.com/search?q=rune%20ui".into())
+        );
+        assert_eq!(root("github").action, Action::Type("gh ".into()));
+        assert_eq!(root("c").title, "Sleep", "an alias beats apps");
+        assert_eq!(root("calude").title, "Claude");
+        assert_eq!(root("bluetooth").title, "Bluetooth and devices");
+        assert_eq!(root("sign-off").action, Action::Paste("Best".into()));
+        assert_eq!(
+            root("> npm run dev").action,
+            Action::Terminal("npm run dev".into(), crate::files::home())
+        );
+    }
+
+    #[test]
+    fn windows_move_to_any_workspace() {
+        let mut sources = sources();
+        sources.workspaces = vec![
+            ("Main".into(), "Home".into()),
+            ("7".into(), "7".into()),
+            ("My games".into(), "Games".into()),
+        ];
+        let rows = sources.sections(&Mode::MoveWindow(Some(2)), "", None);
+        assert_eq!(titles(&rows)[0].1, ["Home", "7", "Dev-stuffs"]);
+        assert_eq!(rows[0].rows[0].sub, "1 window");
+        assert_eq!(
+            rows[0].rows[1].action,
+            Action::Wm("move --workspace 7".into(), Some(2))
+        );
+        assert_eq!(
+            first(&sources, &Mode::Workspaces, "dev").action,
+            Action::Wm("focus --workspace Dev-stuffs".into(), None)
+        );
+    }
+
+    #[test]
+    fn anything_that_loses_work_asks_first() {
+        let mut sources = sources();
+        let file = Program {
+            name: "a.exe".into(),
+            ids: vec![7],
+            memory: 1,
+        };
+        sources.programs = vec![file];
+        let asks = |row: Row| matches!(row.action, Action::Show(Mode::Confirm(..)));
+        for query in ["restart", "shut down", "sign out", "forget"] {
+            assert!(asks(first(&sources, &Mode::Root, query)), "{query}");
+        }
+        assert!(asks(first(&sources, &Mode::Programs, "a")));
+    }
+
+    #[test]
+    fn a_folder_never_moves_into_itself() {
+        let sources = sources();
+        let folder = sources.files[1].path.clone();
+        assert!(
+            sources
+                .sections(&Mode::MoveFile(folder), "", None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn emoji_are_found_by_name_and_code() {
+        let sources = Sources::default();
+        let found = |query| first(&sources, &Mode::Emoji, query).icon;
+        assert_eq!(found("fire"), Icon::Emoji("🔥"));
+        assert_eq!(found("thumbs up"), Icon::Emoji("👍"));
+        assert_eq!(found("tada"), Icon::Emoji("🎉"));
     }
 
     #[test]

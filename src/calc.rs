@@ -1,7 +1,9 @@
-//! The calculator: sums, percentages, unit conversions and dates in plain words.
+//! The calculator: sums, percentages, conversions, dates and times in plain words.
 
-use jiff::Span;
 use jiff::civil::Date;
+use jiff::{Span, Zoned};
+
+use crate::world::{self, Rates};
 
 /// An answered query.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,14 +52,16 @@ const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
 ];
 
-/// Answers `query` if it's a sum, a conversion or a date, with `today` as the current date.
-pub fn answer(query: &str, today: Date) -> Option<Answer> {
+/// Answers `query` if it's a sum, a conversion, a date or a time, given the time it is `now`.
+/// Currencies need `rates`.
+pub fn answer(query: &str, now: &Zoned, rates: Option<&Rates>) -> Option<Answer> {
     let query = query.trim().to_lowercase();
     if query.is_empty() || query.len() > MAX_LEN {
         return None;
     }
-    date(&query, today)
-        .or_else(|| convert(&query))
+    date(&query, now.date())
+        .or_else(|| time(&query, now))
+        .or_else(|| convert(&query, rates))
         .or_else(|| sum(&query))
 }
 
@@ -97,6 +101,18 @@ fn date(query: &str, today: Date) -> Option<Answer> {
     })
 }
 
+/// Answers what time it is or will be somewhere.
+fn time(query: &str, now: &Zoned) -> Option<Answer> {
+    let world::Moment { time, note } = world::moment(query, now)?;
+    let main = time.strftime("%H:%M").to_string();
+    let half = time.strftime("%-I:%M %p").to_string();
+    Some(Answer {
+        note: format!("{note} ({})", time.strftime("%A, %-d %B")),
+        copies: vec![(main.clone(), "24 hours"), (half, "12 hours")],
+        main,
+    })
+}
+
 /// A count and a unit of days or longer.
 fn span(count: &str, unit: &str) -> Option<Span> {
     let count: i64 = if count == "a" || count == "an" {
@@ -131,8 +147,9 @@ fn named_day(words: &[&str], today: Date) -> Option<Date> {
         .find(|date| *date >= today)
 }
 
-/// Answers `72 kg in lb` and `30 c to f`.
-fn convert(query: &str) -> Option<Answer> {
+/// Answers `72 kg in lb`, `30 c to f` and `100 usd in myr`.
+fn convert(query: &str, rates: Option<&Rates>) -> Option<Answer> {
+    let query = &spell_currency(query);
     let split = query.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')?;
     let (value, rest) = query.split_at(split);
     let value: f64 = value.parse().ok()?;
@@ -145,7 +162,9 @@ fn convert(query: &str) -> Option<Answer> {
         ("f", "c") => (value - 32.0) * 5.0 / 9.0,
         _ => {
             let unit = |name: &str| UNITS.iter().find(|(names, ..)| names.contains(&name));
-            let ((_, kind, from), (_, to_kind, to)) = (unit(from)?, unit(to)?);
+            let (Some((_, kind, from)), Some((_, to_kind, to))) = (unit(from), unit(to)) else {
+                return exchange(value, from, to, rates?);
+            };
             if kind != to_kind {
                 return None;
             }
@@ -164,6 +183,47 @@ fn convert(query: &str) -> Option<Answer> {
         note: format!("{} {from}", number(value)),
         copies: vec![
             (main.clone(), "With unit"),
+            (shown.replace(',', ""), "Number only"),
+        ],
+        main,
+    })
+}
+
+/// Writes `$100` and `rm 100` as `100 usd` and `100 myr`.
+fn spell_currency(query: &str) -> String {
+    let signs = [
+        ("$", "usd"),
+        ("€", "eur"),
+        ("£", "gbp"),
+        ("¥", "jpy"),
+        ("rm", "myr"),
+    ];
+    for (sign, code) in signs {
+        if let Some(rest) = query.strip_prefix(sign)
+            && let Some((amount, rest)) = rest.trim_start().split_once(' ')
+        {
+            return format!("{amount} {code} {rest}");
+        }
+    }
+    query.to_string()
+}
+
+/// Converts money.
+fn exchange(value: f64, from: &str, to: &str, rates: &Rates) -> Option<Answer> {
+    let result = rates.convert(value, from, to)?;
+    // Small amounts keep their digits, as in `1 idr in usd`.
+    let shown = if result.abs() < 1.0 {
+        number(result)
+    } else {
+        number((result * 100.0).round() / 100.0)
+    };
+    let main = format!("{shown} {}", to.to_uppercase());
+    let paid = format!("{} {}", number(value), from.to_uppercase());
+    Some(Answer {
+        // Naming the service is its condition for free use.
+        note: format!("{paid}, rates from exchangerate-api.com, {}", rates.day()),
+        copies: vec![
+            (main.clone(), "With currency"),
             (shown.replace(',', ""), "Number only"),
         ],
         main,
@@ -322,11 +382,31 @@ pub fn today() -> Date {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jiff::civil::date as day;
+
+    /// The answer to `query` at noon on a day in Kuala Lumpur, with a few made-up rates.
+    fn on(day: &str, query: &str) -> Option<Answer> {
+        let now = format!("{day}T12:00[Asia/Kuala_Lumpur]").parse().unwrap();
+        answer(query, &now, Some(&world::tests::rates()))
+    }
 
     /// The main answer to `query` on 28 December 2026.
     fn main(query: &str) -> Option<String> {
-        answer(query, day(2026, 12, 28)).map(|a| a.main)
+        on("2026-12-28", query).map(|a| a.main)
+    }
+
+    #[test]
+    fn money_and_clocks() {
+        for (query, expected) in [
+            ("100 usd in myr", "400 MYR"),
+            ("$1000 to myr", "4,000 MYR"),
+            ("rm 100 in eur", "20 EUR"),
+            ("1 myr in usd", "0.25 USD"),
+            ("3pm london", "23:00"),
+            ("time in tokyo", "13:00"),
+        ] {
+            assert_eq!(main(query).as_deref(), Some(expected), "{query}");
+        }
+        assert_eq!(answer("100 usd in myr", &Zoned::now(), None), None);
     }
 
     #[test]
@@ -378,13 +458,10 @@ mod tests {
         ] {
             assert_eq!(main(query).as_deref(), Some(expected), "{query}");
         }
-        assert_eq!(
-            answer("10 days ago", day(2026, 12, 28)).unwrap().note,
-            "Friday"
-        );
+        assert_eq!(on("2026-12-28", "10 days ago").unwrap().note, "Friday");
         // The end of a longer month lands on the last day of a shorter one.
         assert_eq!(
-            answer("1 month ago", day(2027, 3, 31)).unwrap().main,
+            on("2027-03-31", "1 month ago").unwrap().main,
             "28 February 2027"
         );
     }
@@ -402,6 +479,8 @@ mod tests {
             "vs-code",
             "c++",
             "5 kg in km",
+            "5 kg in usd",
+            "rm target",
             "()",
             "7-zip",
             "99999999999 years ago",

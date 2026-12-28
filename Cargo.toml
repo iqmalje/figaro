@@ -12,22 +12,34 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "86df731b7171f52c9918f
 # GlazeWM connection, workspace snapshots and icon tiles.
 glaze-hud = { git = "file:///C:/Users/iqmal/Documents/glaze-hud", rev = "787c042da7e05f4b9ecf16f0911771708c998f1c" }
 anyhow = "1"
+# Encodes commands for PowerShell. Rune builds this, `serde`, `serde_json` and `toml` already.
+base64 = "0.22"
+emojis = "0.9"
 # Images on the clipboard. Rune builds both already.
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows = { version = "0.62", features = [
+  "Foundation",
   "UI_ViewManagement",
+  "Web_Http",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
+  "Win32_Security_Cryptography",
   "Win32_System_Com",
   "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_Power",
+  "Win32_System_ProcessStatus",
   "Win32_System_Shutdown",
+  "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_Shell_PropertiesSystem",

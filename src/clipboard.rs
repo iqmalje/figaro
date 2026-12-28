@@ -1,7 +1,6 @@
 //! Copied text and images: watching for them, reading them, and pasting them into another window.
 //!
-//! History stays in memory, like Windows' own: copies are often private, so none is written to
-//! disk.
+//! `store` keeps the history on disk.
 
 use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -33,8 +32,8 @@ use windows::core::{PCWSTR, w};
 /// Copies remembered.
 const MAX_CLIPS: usize = 200;
 
-/// shortcut: longer texts aren't remembered, so history stays small in memory; store them on disk
-/// if that's ever missed.
+/// shortcut: longer texts aren't remembered, so history stays small in memory; read them from disk
+/// when needed if that's ever missed.
 const MAX_BYTES: usize = 256 * 1024;
 
 /// Images remembered. A full screen takes a few megabytes each.
@@ -66,6 +65,20 @@ pub enum Content {
     Image(Arc<Picture>),
 }
 
+impl Content {
+    /// A hash of it, to name its file.
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Text(text) => {
+                let mut hasher = DefaultHasher::new();
+                text.hash(&mut hasher);
+                hasher.finish()
+            }
+            Self::Image(picture) => picture.id,
+        }
+    }
+}
+
 impl From<&str> for Content {
     fn from(text: &str) -> Self {
         Self::Text(text.into())
@@ -95,21 +108,38 @@ impl Picture {
     /// Keeps an image given as straight RGBA. This takes a moment for a large one.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
         let pixels = RgbaImage::from_raw(width, height, rgba).context("image size")?;
-        let mut hasher = DefaultHasher::new();
-        (width, height, pixels.as_raw()).hash(&mut hasher);
         let mut png = Vec::new();
         PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
             .write_image(pixels.as_raw(), width, height, ExtendedColorType::Rgba8)?;
+        Ok(Self::from_pixels(&pixels, png))
+    }
+
+    /// Reads an image back from `png`.
+    pub fn from_png(png: Vec<u8>) -> Result<Self> {
+        let pixels = image::load_from_memory(&png)?.into_rgba8();
+        Ok(Self::from_pixels(&pixels, png))
+    }
+
+    /// The compressed image.
+    pub fn png(&self) -> &[u8] {
+        &self.png
+    }
+
+    /// An image from its pixels and the same pixels compressed.
+    fn from_pixels(pixels: &RgbaImage, png: Vec<u8>) -> Self {
+        let (width, height) = pixels.dimensions();
+        let mut hasher = DefaultHasher::new();
+        (width, height, pixels.as_raw()).hash(&mut hasher);
         let scale = f64::from(THUMB) / f64::from(width.max(height).max(THUMB));
         let side = |length: u32| ((f64::from(length) * scale) as u32).max(1);
-        let thumb = imageops::thumbnail(&pixels, side(width), side(height));
-        Ok(Self {
+        let thumb = imageops::thumbnail(pixels, side(width), side(height));
+        Self {
             id: hasher.finish(),
             width,
             height,
             png,
             thumb: (thumb.width(), thumb.height(), thumb.into_raw()),
-        })
+        }
     }
 
     /// Puts the image back on the clipboard.
@@ -131,30 +161,54 @@ pub struct Clip {
     /// What to search, in lowercase.
     pub search: String,
     pub at: Zoned,
+    /// Whether it's kept until the user says otherwise.
+    pub is_pinned: bool,
 }
 
-/// Puts `content` at the front of `clips`, moving it there if it was copied before.
-pub fn remember(clips: &mut Vec<Clip>, content: Content, at: Zoned) {
-    let search = match &content {
-        Content::Text(text) if text.trim().is_empty() || text.len() > MAX_BYTES => return,
-        Content::Text(text) => text.to_lowercase(),
-        Content::Image(_) => "image screenshot picture".into(),
-    };
-    clips.retain(|clip| clip.content != content);
-    clips.insert(
-        0,
-        Clip {
+impl Clip {
+    /// Something copied at `at`.
+    pub fn new(content: Content, at: Zoned, is_pinned: bool) -> Self {
+        let search = match &content {
+            Content::Text(text) => text.to_lowercase(),
+            Content::Image(_) => "image screenshot picture".into(),
+        };
+        Self {
             content,
             search,
             at,
-        },
-    );
-    let mut images = 0;
+            is_pinned,
+        }
+    }
+}
+
+/// Pins `content`, or unpins it.
+pub fn pin(clips: &mut [Clip], content: &Content, is_pinned: bool) {
+    if let Some(clip) = clips.iter_mut().find(|clip| clip.content == *content) {
+        clip.is_pinned = is_pinned;
+    }
+}
+
+/// Puts `content` at the front of `clips`, moving it there if it was copied before. Pinned copies
+/// don't count towards the limits.
+pub fn remember(clips: &mut Vec<Clip>, content: Content, at: Zoned) {
+    if let Content::Text(text) = &content
+        && (text.trim().is_empty() || text.len() > MAX_BYTES)
+    {
+        return;
+    }
+    let before = clips.iter().position(|clip| clip.content == content);
+    let is_pinned = before.is_some_and(|i| clips.remove(i).is_pinned);
+    clips.insert(0, Clip::new(content, at, is_pinned));
+    let (mut all, mut images) = (0, 0);
     clips.retain(|clip| {
-        images += usize::from(matches!(clip.content, Content::Image(_)));
-        images <= MAX_IMAGES || matches!(clip.content, Content::Text(_))
+        if clip.is_pinned {
+            return true;
+        }
+        let is_image = matches!(clip.content, Content::Image(_));
+        all += 1;
+        images += usize::from(is_image);
+        all <= MAX_CLIPS && (images <= MAX_IMAGES || !is_image)
     });
-    clips.truncate(MAX_CLIPS);
 }
 
 /// Calls `tell` with what's on the clipboard now, and with everything copied later. Blocks.
@@ -369,6 +423,15 @@ mod tests {
             remember(&mut clips, i.to_string().as_str().into(), Zoned::now());
         }
         assert_eq!(clips.len(), MAX_CLIPS);
+
+        pin(&mut clips, &"0".into(), true);
+        pin(&mut clips, &"7".into(), true);
+        for i in 0..MAX_CLIPS {
+            remember(&mut clips, format!("new {i}").as_str().into(), Zoned::now());
+        }
+        assert_eq!(clips.len(), MAX_CLIPS + 1, "pinned copies stay");
+        remember(&mut clips, "7".into(), Zoned::now());
+        assert!(clips[0].is_pinned, "copying it again keeps the pin");
     }
 
     #[test]

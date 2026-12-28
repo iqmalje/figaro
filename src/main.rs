@@ -8,12 +8,20 @@
 mod actions;
 mod apps;
 mod calc;
+mod chat;
 mod clipboard;
+mod color;
 mod files;
+mod processes;
 mod rows;
 mod search;
+mod settings;
+mod shortcuts;
+mod store;
 mod style;
 mod ui;
+mod winget;
+mod world;
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -22,6 +30,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
+use clipboard::Clip;
+use glaze_hud::rules::RulesFile;
 use rune::raw_window_handle::RawWindowHandle;
 use rune::{AppHandle, WindowOptions, WindowsWindowOptions};
 use ui::Glint;
@@ -69,10 +79,17 @@ fn main() -> anyhow::Result<()> {
         .name("glint-sources".into())
         .spawn(move || load_sources(&sources, &requests))?;
 
+    let folder = data_folder();
     let copies = handle.clone();
+    let clips_folder = folder.as_ref().map(|folder| folder.join("clips"));
+    let (save_clips, to_save) = channel();
     thread::Builder::new()
         .name("glint-clipboard".into())
         .spawn(move || {
+            // Before watching, so what's copied now lands on top of what was before.
+            if let Some(folder) = clips_folder {
+                keep_clips(folder, &copies, to_save);
+            }
             let tell = move |content| copies.update(move |s, _| s.add_clip(content));
             if let Err(e) = clipboard::watch(tell) {
                 tracing::warn!("copies won't be remembered: {e:#}");
@@ -84,12 +101,15 @@ fn main() -> anyhow::Result<()> {
         news.update(move |s: &mut Glint, _| s.apply(event));
     })?;
 
-    let folder = data_folder();
+    let glazewm = Rc::new(glazewm);
+    let commands = glazewm.clone();
     app.init(move || {
         let mut glint = Glint::default();
         glint.window = Some(handle);
         glint.refresh = Some(refresh);
         glint.native = native;
+        glint.glazewm = Some(commands);
+        glint.save_clips = Some(save_clips);
         if let Some(folder) = folder {
             let read = |file: &PathBuf| std::fs::read_to_string(file).unwrap_or_default();
             let (recent, position) = (folder.join("recent.txt"), folder.join("position.txt"));
@@ -97,6 +117,7 @@ fn main() -> anyhow::Result<()> {
             glint.dragged_to = ui::parse_position(&read(&position));
             glint.recent_file = Some(recent);
             glint.position_file = Some(position);
+            glint.shortcuts_file = Some(shortcuts_file());
         }
         glint
     })
@@ -105,13 +126,55 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Where recent apps and the window's position are remembered, beside GlazeWM's and glaze-hud's files.
+/// Glint's folder, beside GlazeWM's and glaze-hud's.
+fn folder() -> PathBuf {
+    files::home().join(r".glzr\glint")
+}
+
+/// The user's quicklinks, aliases and snippets.
+fn shortcuts_file() -> PathBuf {
+    folder().join("glint.toml")
+}
+
+/// The last exchange rates.
+fn rates_file() -> PathBuf {
+    folder().join("rates.json")
+}
+
+/// Every workspace in GlazeWM's config, as name and label.
+fn workspaces() -> Vec<(String, String)> {
+    let listed = RulesFile::from_env().and_then(|file| file.workspaces());
+    listed.unwrap_or_else(|e| {
+        tracing::warn!("couldn't read GlazeWM's workspaces: {e:#}");
+        Vec::new()
+    })
+}
+
+/// Loads the clipboard history from `folder`, then saves every change to it on its own thread.
+fn keep_clips(folder: PathBuf, app: &AppHandle<Glint>, changes: Receiver<Vec<Clip>>) {
+    let (mut store, clips) = match store::Store::open(folder) {
+        Ok(opened) => opened,
+        Err(e) => return tracing::warn!("copies won't be saved: {e:#}"),
+    };
+    app.update(|s, _| s.set_clips(clips));
+    thread::spawn(move || {
+        while let Ok(mut clips) = changes.recv() {
+            // Only the latest matters.
+            while let Ok(newer) = changes.try_recv() {
+                clips = newer;
+            }
+            store.save(&clips);
+        }
+    });
+}
+
+/// Makes the folder for everything Glint remembers.
 fn data_folder() -> Option<PathBuf> {
-    let folder = files::home().join(r".glzr\glint");
+    let folder = folder();
     match std::fs::create_dir_all(&folder) {
         Ok(()) => Some(folder),
         Err(e) => {
-            tracing::warn!("recent apps and the position won't be saved: {e}");
+            tracing::warn!("nothing will be remembered: {e}");
             None
         }
     }
@@ -135,7 +198,11 @@ fn load_sources(app: &AppHandle<Glint>, requests: &Receiver<()>) {
         };
         let index = files::index();
         tracing::info!("{} apps, {} files", ids.len(), index.len());
-        app.update(|s, _| s.set_files(index));
+        let workspaces = workspaces();
+        app.update(|s, _| {
+            s.sources.workspaces = workspaces;
+            s.set_files(index);
+        });
         for id in ids {
             // Each icon is read once, whether or not it works.
             if with_icons.insert(id.clone()) {
@@ -145,8 +212,26 @@ fn load_sources(app: &AppHandle<Glint>, requests: &Receiver<()>) {
                 }
             }
         }
+        load_rates(app);
+        // Changing several files asks several times.
         if requests.recv().is_err() {
             return;
         }
+        while requests.try_recv().is_ok() {}
+    }
+}
+
+/// Loads saved exchange rates, and new ones if those are old.
+fn load_rates(app: &AppHandle<Glint>) {
+    let file = rates_file();
+    let (mut rates, is_old) = world::saved_rates(&file);
+    if is_old {
+        match world::fetch_rates(&file) {
+            Ok(fresh) => rates = Some(fresh),
+            Err(e) => tracing::warn!("couldn't fetch exchange rates: {e:#}"),
+        }
+    }
+    if rates.is_some() {
+        app.update(|s, _| s.rates = rates);
     }
 }

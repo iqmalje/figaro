@@ -3,17 +3,27 @@
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use crate::clipboard::Content;
+use anyhow::{Context, Result, ensure};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation,
+    IFileOperation, IShellItem, SHCreateItemFromParsingName, SHEmptyRecycleBinW, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsIconic, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindowAsync,
+    GetWindowRect, IsIconic, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
+    SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
 };
 use windows::core::{HSTRING, PCWSTR};
+
+use crate::clipboard::Content;
+use crate::rows::Mode;
 
 /// What a row does when picked.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,25 +32,62 @@ pub enum Action {
     Launch(String),
     /// Goes to a window, and its workspace.
     Focus(u64),
+    /// Closes a window, as its close button does.
+    Close(u64),
     /// Browses a folder in the launcher.
     Browse(PathBuf),
-    /// Lists every window in the launcher.
-    Windows,
-    /// Lists what was copied in the launcher.
-    Clipboard,
+    /// Shows something else in the launcher.
+    Show(Mode),
+    /// Puts text in the search field.
+    Type(String),
+    /// Leaves a question without doing what it asks about.
+    Cancel,
     /// Opens a file with its app.
     Open(PathBuf),
     /// Shows a file in File Explorer.
     Reveal(PathBuf),
-    /// Opens a web page.
+    /// Opens a web page, or whatever a quicklink leads to.
     Web(String),
     Copy(Content),
     /// Copies something and pastes it into the window behind the launcher.
     Paste(Content),
+    /// Keeps a copy, or stops keeping it.
+    Pin(Content, bool),
+    /// Drops a copy from the history.
+    Forget(Content),
+    /// Drops every copy that isn't pinned.
+    ForgetAll,
+    /// Gives an app or command a short name: its name, then the short one.
+    SaveAlias(String, String),
+    /// Keeps text as a snippet: its name, then the text.
+    SaveSnippet(String, String),
+    /// Gives a file or folder a new name.
+    Rename(PathBuf, String),
+    /// Moves a file or folder into a folder.
+    Move(PathBuf, PathBuf),
+    /// Moves a file or folder to the Recycle Bin.
+    Recycle(PathBuf),
+    /// Runs a command in a terminal, in a folder.
+    Terminal(String, PathBuf),
+    /// Tells GlazeWM something about a window, or about the focused one.
+    Wm(String, Option<u64>),
+    /// Stops a program: its file name and process ids.
+    Stop(String, Vec<u32>),
+    /// Looks for apps to install.
+    FindPackages(String),
+    /// Lists installed apps with this in their name, to uninstall one.
+    FindInstalled(String),
+    /// Asks Claude, in the launcher.
+    Ask(String),
     /// Lets the user pick what to capture, onto the clipboard.
     Screenshot,
+    /// Lets the user pick a colour from the screen.
+    PickColor,
     Lock,
     Sleep,
+    /// Restarts, shuts down or signs out, by the arguments of Windows' `shutdown`.
+    Power(&'static str),
+    EmptyBin,
     Quit,
 }
 
@@ -48,17 +95,36 @@ impl Action {
     /// What the action is called beside its key.
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Launch(_) | Self::Open(_) | Self::Web(_) | Self::Windows | Self::Clipboard => {
-                "Open"
-            }
+            Self::Show(Mode::Confirm(_, action)) => action.label(),
+            Self::Wm(command, _) if command.starts_with("move") => "Move here",
+            Self::Wm(command, _) if command.starts_with("focus") => "Go there",
+            Self::Launch(_) | Self::Open(_) | Self::Web(_) | Self::Show(_) => "Open",
             Self::Focus(_) => "Go to window",
+            Self::Close(_) => "Close window",
             Self::Browse(_) => "Open folder",
+            Self::Type(_) => "Search",
+            Self::Cancel => "Cancel",
             Self::Reveal(_) => "Show in Explorer",
             Self::Copy(_) => "Copy",
             Self::Paste(_) => "Paste",
+            Self::Pin(_, true) => "Pin",
+            Self::Pin(_, false) => "Unpin",
+            Self::Forget(_) | Self::ForgetAll => "Forget",
+            Self::SaveAlias(..) | Self::SaveSnippet(..) => "Save",
+            Self::Rename(..) => "Rename",
+            Self::Move(..) => "Move here",
+            Self::Recycle(_) => "Move to Recycle Bin",
+            Self::Terminal(..) => "Run",
+            Self::Wm(..) => "Do it",
+            Self::Stop(..) => "Stop",
+            Self::FindPackages(_) | Self::FindInstalled(_) => "Find",
+            Self::Ask(_) => "Ask",
             Self::Screenshot => "Capture",
+            Self::PickColor => "Pick",
             Self::Lock => "Lock",
             Self::Sleep => "Sleep",
+            Self::Power(_) => "Continue",
+            Self::EmptyBin => "Empty",
             Self::Quit => "Quit",
         }
     }
@@ -66,39 +132,111 @@ impl Action {
 
 /// Starts the app with this id.
 pub fn launch(id: &str) {
-    shell(format!(r"shell:AppsFolder\{id}"), String::new());
+    open(&format!(r"shell:AppsFolder\{id}"));
 }
 
 /// Opens a file or web page with its default app.
 pub fn open(target: &str) {
-    shell(target.to_string(), String::new());
+    shell(target.to_string(), String::new(), None, SW_SHOWNORMAL);
 }
 
 /// Shows a file in File Explorer, selected.
 pub fn reveal(path: &Path) {
     // File names can't hold quotes, so none need escaping.
-    shell(
-        "explorer.exe".into(),
-        format!("/select,\"{}\"", path.display()),
-    );
+    let args = format!("/select,\"{}\"", path.display());
+    shell("explorer.exe".into(), args, None, SW_SHOWNORMAL);
+}
+
+/// Runs a PowerShell command in a terminal, which stays open. An empty one only opens it.
+pub fn terminal(command: &str, folder: &Path) {
+    let args = if command.is_empty() {
+        "-NoLogo".to_string()
+    } else {
+        // Encoded, so nothing between here and there reads its quotes.
+        let units: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let command = BASE64_STANDARD.encode(units);
+        format!("-NoLogo -NoExit -EncodedCommand {command}")
+    };
+    let folder = Some(folder.to_path_buf());
+    shell("powershell.exe".into(), args, folder, SW_SHOWNORMAL);
+}
+
+/// Restarts, shuts down or signs out.
+pub fn power(args: &str) {
+    shell("shutdown.exe".into(), args.into(), None, SW_HIDE);
+}
+
+/// Empties the Recycle Bin. Windows asks first.
+pub fn empty_bin() {
+    thread::spawn(|| {
+        crate::apps::init_com();
+        // SAFETY: no preconditions. It fails when the bin is empty already, or on a no.
+        if let Err(e) = unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), 0) } {
+            tracing::info!("the Recycle Bin wasn't emptied: {e}");
+        }
+    });
+}
+
+/// Asks a window to close.
+pub fn close(handle: u64) {
+    let window = HWND(handle as usize as *mut _);
+    // SAFETY: this accepts any handle and fails on a closed window's.
+    if let Err(e) = unsafe {
+        PostMessageW(
+            Some(window),
+            WM_CLOSE,
+            Default::default(),
+            Default::default(),
+        )
+    } {
+        tracing::warn!("couldn't close window {handle:#x}: {e}");
+    }
+}
+
+/// Renames, moves or recycles as File Explorer does: it asks before replacing anything, and
+/// Ctrl+Z there undoes it. Blocks, and needs `init_com` on this thread.
+pub fn change_file(action: &Action) -> Result<()> {
+    // SAFETY: COM calls on interfaces that live through them, with strings that outlive them.
+    unsafe {
+        let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        work.SetOperationFlags(
+            FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_ADDUNDORECORD | FOFX_RECYCLEONDELETE,
+        )?;
+        let item = |path: &Path| -> Result<IShellItem> {
+            let found = SHCreateItemFromParsingName(&HSTRING::from(path), None);
+            found.with_context(|| format!("couldn't find {}", path.display()))
+        };
+        match action {
+            Action::Rename(path, name) => {
+                ensure!(
+                    !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']),
+                    r#"a name can't have \ / : * ? " < > |"#
+                );
+                work.RenameItem(&item(path)?, &HSTRING::from(name), None)?;
+            }
+            Action::Move(path, folder) => {
+                work.MoveItem(&item(path)?, &item(folder)?, PCWSTR::null(), None)?;
+            }
+            Action::Recycle(path) => work.DeleteItem(&item(path)?, None)?,
+            _ => return Ok(()),
+        }
+        work.PerformOperations()?;
+    }
+    Ok(())
 }
 
 /// Runs `file` through the shell on its own thread, since that can take a while.
-fn shell(file: String, args: String) {
+fn shell(file: String, args: String, folder: Option<PathBuf>, show: SHOW_WINDOW_CMD) {
     thread::spawn(move || {
         crate::apps::init_com();
         let (wide_file, args) = (HSTRING::from(&file), HSTRING::from(args));
-        // SAFETY: both strings outlive the call.
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR::null(),
-                &wide_file,
-                &args,
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
+        let folder = folder.map(|f| HSTRING::from(f.as_path()));
+        let folder = folder
+            .as_ref()
+            .map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr()));
+        // SAFETY: the strings outlive the call.
+        let result =
+            unsafe { ShellExecuteW(None, PCWSTR::null(), &wide_file, &args, folder, show) };
         // Values up to 32 are errors.
         if result.0 as usize <= 32 {
             tracing::warn!("couldn't open {file}: error {}", result.0 as usize);
@@ -176,6 +314,27 @@ pub fn encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_renamed_moved_and_never_replaced_by_a_bad_name() {
+        crate::apps::init_com();
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old.txt"), dir.path().join("new.txt"));
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&old, "text").unwrap();
+
+        assert!(change_file(&Action::Rename(old.clone(), r"folder\x.txt".into())).is_err());
+        change_file(&Action::Rename(old.clone(), "new.txt".into())).unwrap();
+        assert!(new.is_file() && !old.exists());
+        change_file(&Action::Move(new.clone(), folder.clone())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("new.txt")).unwrap(),
+            "text"
+        );
+        assert!(!new.exists());
+        assert!(change_file(&Action::Recycle(new)).is_err(), "it's gone");
+    }
 
     #[test]
     fn encodes_queries() {
