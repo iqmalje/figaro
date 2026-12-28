@@ -2154,6 +2154,31 @@ mod tests {
     }
 
     #[test]
+    fn the_look_resets_and_that_can_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = || look::load(&dir.path().join(look::FILE)).unwrap();
+        let mut rt = launcher();
+        rt.state.folder = Some(dir.path().to_path_buf());
+        let changed = Look {
+            corners: 0,
+            ..Look::default()
+        };
+        rt.update(|s, _| s.change_look(changed.clone()));
+        press(&mut rt, Key::Command(','), true);
+        type_text(&mut rt, "reset");
+        assert_eq!(rt.state.row().unwrap().title, "Reset the look");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(saved(), Look::default());
+        let mut rows = rt.state.sections.iter().flat_map(|s| &s.rows);
+        assert!(
+            rows.all(|r| r.title != "Reset the look"),
+            "nothing to reset"
+        );
+        rt.update(|s, tx| s.run(Action::UndoLook, tx));
+        assert_eq!(saved(), changed);
+    }
+
+    #[test]
     fn long_text_stays_inside_the_search_field() {
         let mut rt = launcher();
         let place = rt.presented("query").unwrap().0;

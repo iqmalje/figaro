@@ -717,6 +717,14 @@ impl Sources {
                 Action::UndoLook,
             ));
         }
+        if self.look != Look::default() {
+            looks.push(plain(
+                "Reset the look",
+                "Back to the original. Saved looks stay",
+                glyph::UNDO,
+                Action::Wear(Look::default().into()),
+            ));
+        }
         let settings = Setting::ALL.into_iter().map(|setting| Row {
             tag: setting.value(&self.look, &self.library),
             icon: match setting {
