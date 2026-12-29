@@ -1,13 +1,13 @@
-# Designing a look for Glint
+# Designing a look for Figaro
 
-Glint is a small launcher window: a search field, a list of rows and a footer, 684 by 486 points.
+Figaro is a small launcher window: a search field, a list of rows and a footer, 684 by 486 points.
 A look is one TOML document, and may have its own animated background as a WGSL shader.
 
 ## The look
 
 ```toml
 name = "Two or three words"
-background = "#0b1026"  # The panel. Very dark or very light; Glint picks the text color from it.
+background = "#0b1026"  # The panel. Very dark or very light; Figaro picks the text color from it.
 accent = "#5ef2c0"  # Highlights. Vivid.
 colors = ["#16c79a", "#3b6cff", "#a23bff"]  # 2 to 5, for the background and border effects.
 scene = "aurora"  # none, aurora, mesh, ink, waves, lava, glass, pixels, dots, grain, metal, stars, custom
@@ -48,9 +48,9 @@ These are there to use:
 - `hash(p: vec2f) -> f32`, `noise(p: vec2f) -> f32`, `fbm(p: vec2f) -> f32`: random, smooth and
   cloudy noise, all 0 to 1.
 
-Limits, which Glint enforces:
+Limits, which Figaro enforces:
 
-- No attributes (`@`), bindings, `var<...>` globals, or names starting with `glint_`.
+- No attributes (`@`), bindings, `var<...>` globals, or names starting with `figaro_`.
 - One point gets 2000 loop steps in all, and a frame must take under 4 ms. Aim for under 1 ms.
 - Brightness is capped so that text on it stays readable. Dark panels get a dark background, so
   use saturated color rather than white for impact.

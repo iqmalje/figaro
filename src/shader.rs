@@ -2,7 +2,7 @@
 //!
 //! One is a WGSL function giving a colour for each point behind the list. That's all it can do:
 //! it has no files, keys or state, its loops end, and its brightness is held where text on it
-//! stays readable. It runs on a device of its own before Glint's window ever draws it.
+//! stays readable. It runs on a device of its own before Figaro's window ever draws it.
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
@@ -36,7 +36,7 @@ const UNIFORM: usize = 4 * (6 + COLORS);
 /// Goes after the user's source, so that errors have their line numbers.
 const WRAPPER: &str = include_str!("shader.wgsl");
 /// Goes into every loop. The budget is one point's, across all its loops.
-const GUARD: &str = " glint_steps += 1u; if (glint_steps > 2000u) { break; } ";
+const GUARD: &str = " figaro_steps += 1u; if (figaro_steps > 2000u) { break; } ";
 
 /// What a background is drawn with.
 pub struct Paint {
@@ -58,7 +58,7 @@ pub fn compile(source: &str) -> Result<String> {
         !code.contains('@'),
         "it can't have attributes such as @group"
     );
-    ensure!(!code.contains("glint_"), "names with glint_ are taken");
+    ensure!(!code.contains("figaro_"), "names with figaro_ are taken");
     ensure!(!code.contains("var<"), "it can't have var<...> globals");
     let shader = format!("{}\n{WRAPPER}", guarded(&code)?);
     let at = |line: Option<u32>| match line {
@@ -169,9 +169,9 @@ pub fn load(folder: &Path, name: &str) -> Result<Arc<str>> {
     }
     ensure!(
         !known.lines().any(|line| line == format!("{id} trying")),
-        "{name} crashed Glint, so it stays off until it's changed"
+        "{name} crashed Figaro, so it stays off until it's changed"
     );
-    // If trying it takes Glint down, this is what's left of it.
+    // If trying it takes Figaro down, this is what's left of it.
     rewrite(&mut file, &format!("{known}{id} trying\n"))?;
     let frame = measure(&shader);
     // Too slow or refused is an ordinary answer, and may be asked again.
@@ -276,7 +276,7 @@ impl Brush {
             layout: None,
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: Some("glint_corner"),
+                entry_point: Some("figaro_corner"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
@@ -288,7 +288,7 @@ impl Brush {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: Some("glint_point"),
+                entry_point: Some("figaro_point"),
                 compilation_options: Default::default(),
                 targets: &[Some(target)],
             }),
@@ -380,12 +380,12 @@ mod tests {
         for bad in [
             "@group(0) @binding(1) var<storage, read_write> all: array<u32>;\n",
             "var<workgroup> x: u32;\n",
-            "fn reset() { glint_steps = 0u; }\n",
+            "fn reset() { figaro_steps = 0u; }\n",
         ] {
             assert!(compile(&format!("{bad}{PLAIN}")).is_err(), "{bad}");
         }
         compile(&format!(
-            "// for @you, /* glint_\n/* loop /* nested */ @ */{PLAIN}"
+            "// for @you, /* figaro_\n/* loop /* nested */ @ */{PLAIN}"
         ))
         .unwrap();
         for name in ["../a.wgsl", r"..\a.wgsl", "C:a.wgsl", "a.txt"] {
@@ -399,7 +399,7 @@ mod tests {
         let code = "for (var i = (0); i < 9; i++) { loop { while (true) { } } } let forest = 1;";
         let guarded = guarded(code).unwrap();
         assert_eq!(guarded.matches(GUARD).count(), 3);
-        assert!(guarded.contains("i++) { glint_steps"));
+        assert!(guarded.contains("i++) { figaro_steps"));
 
         let endless = PLAIN.replace(
             "    return",

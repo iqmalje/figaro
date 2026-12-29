@@ -1,4 +1,4 @@
-//! Glint: a fast launcher for Windows, companion to Glimmer.
+//! Figaro: a fast launcher for Windows.
 //!
 //! It starts hidden and stays loaded, so the hotkey only has to show a window.
 
@@ -15,7 +15,10 @@ mod color;
 mod effects;
 mod emoji;
 mod files;
+mod glazewm;
 mod habits;
+mod icons;
+mod keys;
 mod look;
 mod picture;
 mod place;
@@ -39,15 +42,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
 use clipboard::Clip;
-use glimmer::rules::RulesFile;
 use rune::raw_window_handle::RawWindowHandle;
 use rune::{AppHandle, WindowOptions, WindowsWindowOptions};
-use ui::Glint;
-
-/// Opens and closes the launcher.
-const HOTKEY: &str = "alt+space";
-/// Opens and closes the emoji, from any app.
-const EMOJI_HOTKEY: &str = "alt+semicolon";
+use ui::Figaro;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -60,10 +57,10 @@ fn main() -> anyhow::Result<()> {
     {
         return look_command(args);
     }
-    // Debug builds draw their scenes while Glint runs.
+    // Debug builds draw their scenes while Figaro runs.
     let is_snapshot = cfg!(debug_assertions) && args.iter().any(|arg| arg == "--snap");
-    if !is_snapshot && !rune::single_instance("dev.glint") {
-        tracing::info!("Glint is already running");
+    if !is_snapshot && !rune::single_instance("dev.figaro") {
+        tracing::info!("Figaro is already running");
         return Ok(());
     }
 
@@ -81,9 +78,7 @@ fn main() -> anyhow::Result<()> {
         // A tool window: no taskbar button, and GlazeWM leaves it alone instead of tiling it.
         .windows_window(WindowsWindowOptions::default().tool_window(true))
         .keep_running()
-        .global_shortcut(HOTKEY, Glint::toggle)
-        .global_shortcut(EMOJI_HOTKEY, Glint::toggle_emoji)
-        .on_focus(Glint::on_focus);
+        .on_focus(Figaro::on_focus);
     let native = Rc::new(Cell::new(0));
     let created = native.clone();
     let app = app.on_window(move |window| {
@@ -101,7 +96,7 @@ fn main() -> anyhow::Result<()> {
     let (refresh, requests) = channel();
     let sources = handle.clone();
     thread::Builder::new()
-        .name("glint-sources".into())
+        .name("figaro-sources".into())
         .spawn(move || load_sources(&sources, &requests))?;
 
     let folder = data_folder();
@@ -109,7 +104,7 @@ fn main() -> anyhow::Result<()> {
     let clips_folder = folder.as_ref().map(|folder| folder.join("clips"));
     let (save_clips, to_save) = channel();
     thread::Builder::new()
-        .name("glint-clipboard".into())
+        .name("figaro-clipboard".into())
         .spawn(move || {
             // Before watching, so what's copied now lands on top of what was before.
             if let Some(folder) = clips_folder {
@@ -122,61 +117,59 @@ fn main() -> anyhow::Result<()> {
         })?;
 
     let news = handle.clone();
-    let glazewm = glimmer::start(glimmer::bridge::url_from_env(), move |event| {
-        news.update(move |s: &mut Glint, _| s.apply(event));
+    let glazewm = glazewm::start(glazewm::URL.into(), move |event| {
+        news.update(move |s: &mut Figaro, _| s.apply(event));
     })?;
 
-    let glazewm = Rc::new(glazewm);
-    let commands = glazewm.clone();
     // Its first look at the shortcuts makes the file.
     let is_new = !is_snapshot && !shortcuts_file().exists();
     app.init(move || {
-        let mut glint = Glint::default();
-        if is_new {
-            handle.update(Glint::welcome);
+        let mut figaro = Figaro::default();
+        if !is_snapshot {
+            // Its shortcuts can only be registered once it runs.
+            handle.update(move |s: &mut Figaro, tx| s.start(is_new, tx));
         }
-        glint.window = Some(handle);
-        glint.refresh = Some(refresh);
-        glint.native = native;
-        glint.glazewm = Some(commands);
-        glint.save_clips = Some(save_clips);
+        figaro.window = Some(handle);
+        figaro.refresh = Some(refresh);
+        figaro.native = native;
+        figaro.glazewm = Some(glazewm);
+        figaro.save_clips = Some(save_clips);
         // It starts hidden.
-        glint.rest();
+        figaro.rest();
         if let Some(folder) = folder {
-            glint.folder = Some(folder.clone());
+            figaro.folder = Some(folder.clone());
             let learned = |file: &str| {
                 habits::Habits::load(&folder.join(file)).unwrap_or_else(|e| {
                     tracing::warn!("couldn't read {file}: {e:#}");
                     Default::default()
                 })
             };
-            glint.sources.habits = learned(habits::FILE);
-            glint.sources.emoji_habits = learned(habits::EMOJI_FILE);
-            glint.load_look();
+            figaro.sources.habits = learned(habits::FILE);
+            figaro.sources.emoji_habits = learned(habits::EMOJI_FILE);
+            figaro.load_look();
             // There's nothing to go back to yet.
-            glint.sources.has_older_look = false;
+            figaro.sources.has_older_look = false;
             let read = |file: &PathBuf| std::fs::read_to_string(file).unwrap_or_default();
             let (recent, position) = (folder.join("recent.txt"), folder.join("position.txt"));
-            glint.sources.recent = read(&recent).lines().map(String::from).collect();
-            glint.dragged_to = ui::parse_position(&read(&position));
-            glint.recent_file = Some(recent);
-            glint.position_file = Some(position);
-            glint.shortcuts_file = Some(shortcuts_file());
+            figaro.sources.recent = read(&recent).lines().map(String::from).collect();
+            figaro.dragged_to = ui::parse_position(&read(&position));
+            figaro.recent_file = Some(recent);
+            figaro.position_file = Some(position);
+            figaro.shortcuts_file = Some(shortcuts_file());
         }
-        glint
+        figaro
     })
     .run();
-    glazewm.shutdown();
     Ok(())
 }
 
 /// What agents use to check their work: `look check FILE` and `look preview FILE PICTURE`. Neither
-/// changes the look in use, and both work while Glint runs.
+/// changes the look in use, and both work while Figaro runs.
 fn look_command(args: &[String]) -> anyhow::Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["check", file] => check(file.as_ref()).map(drop),
-        ["preview", file, picture] => check(file.as_ref()).map(|glint| {
+        ["preview", file, picture] => check(file.as_ref()).map(|figaro| {
             let args = ["--snap", picture, "--scale", "1.5", "--t", "6"];
             let args = rune::tooling::Args::parse_from(args.map(String::from).to_vec());
             let app = rune::App::new(ui::app_spec())
@@ -185,7 +178,7 @@ fn look_command(args: &[String]) -> anyhow::Result<()> {
                     ..Default::default()
                 })
                 .compositor(effects::Effects::new(None))
-                .init(move || glint);
+                .init(move || figaro);
             rune::tooling::headless(app, args);
         }),
         _ => Err(anyhow::anyhow!(
@@ -201,23 +194,23 @@ fn look_command(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// A launcher wearing the look in `file`, with sample rows, if everything about the look works.
-fn check(file: &std::path::Path) -> anyhow::Result<Glint> {
+fn check(file: &std::path::Path) -> anyhow::Result<Figaro> {
     anyhow::ensure!(file.is_file(), "there's no {}", file.display());
-    let mut glint = Glint::default();
-    glint.sources.look = look::load(file)?;
-    glint.load_asset_now(&folder())?;
-    glint.show_sample();
-    Ok(glint)
+    let mut figaro = Figaro::default();
+    figaro.sources.look = look::load(file)?;
+    figaro.load_asset_now(&folder())?;
+    figaro.show_sample();
+    Ok(figaro)
 }
 
-/// Glint's folder, beside GlazeWM's and Glimmer's.
+/// Figaro's folder, beside GlazeWM's and Glimmer's.
 fn folder() -> PathBuf {
-    files::home().join(r".glzr\glint")
+    files::home().join(r".glzr\figaro")
 }
 
 /// The user's quicklinks, aliases and snippets.
 fn shortcuts_file() -> PathBuf {
-    folder().join("glint.toml")
+    folder().join("figaro.toml")
 }
 
 /// The last exchange rates.
@@ -227,15 +220,14 @@ fn rates_file() -> PathBuf {
 
 /// Every workspace in GlazeWM's config, as name and label.
 fn workspaces() -> Vec<(String, String)> {
-    let listed = RulesFile::from_env().and_then(|file| file.workspaces());
-    listed.unwrap_or_else(|e| {
+    glazewm::workspaces().unwrap_or_else(|e| {
         tracing::warn!("couldn't read GlazeWM's workspaces: {e:#}");
         Vec::new()
     })
 }
 
 /// Loads the clipboard history from `folder`, then saves every change to it on its own thread.
-fn keep_clips(folder: PathBuf, app: &AppHandle<Glint>, changes: Receiver<Vec<Clip>>) {
+fn keep_clips(folder: PathBuf, app: &AppHandle<Figaro>, changes: Receiver<Vec<Clip>>) {
     let (mut store, clips) = match store::Store::open(folder) {
         Ok(opened) => opened,
         Err(e) => return tracing::warn!("copies won't be saved: {e:#}"),
@@ -252,7 +244,7 @@ fn keep_clips(folder: PathBuf, app: &AppHandle<Glint>, changes: Receiver<Vec<Cli
     });
 }
 
-/// Makes the folder for everything Glint remembers.
+/// Makes the folder for everything Figaro remembers.
 fn data_folder() -> Option<PathBuf> {
     let folder = folder();
     match std::fs::create_dir_all(&folder) {
@@ -265,7 +257,7 @@ fn data_folder() -> Option<PathBuf> {
 }
 
 /// Loads apps, files and icons now and again on every request, until the app is gone.
-fn load_sources(app: &AppHandle<Glint>, requests: &Receiver<()>) {
+fn load_sources(app: &AppHandle<Figaro>, requests: &Receiver<()>) {
     apps::init_com();
     let mut with_icons = HashSet::new();
     loop {
@@ -306,7 +298,7 @@ fn load_sources(app: &AppHandle<Glint>, requests: &Receiver<()>) {
 }
 
 /// Loads saved exchange rates, and new ones if those are old.
-fn load_rates(app: &AppHandle<Glint>) {
+fn load_rates(app: &AppHandle<Figaro>) {
     let file = rates_file();
     let (mut rates, is_old) = world::saved_rates(&file);
     if is_old {

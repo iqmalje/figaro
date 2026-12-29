@@ -3,7 +3,8 @@
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
-use glimmer::snapshot::{Snapshot, Window, Workspace};
+use crate::glazewm::{Snapshot, Window, Workspace};
+use rune::{Shortcut, ShortcutId};
 
 use crate::actions::{Action, encode};
 use crate::apps::App;
@@ -13,6 +14,7 @@ use crate::color;
 use crate::emoji;
 use crate::files::Entry;
 use crate::habits::{Fit, Habits};
+use crate::keys::{self, Hotkey};
 use crate::look::{Hex, Library, Look, Scene, Setting};
 use crate::picture::ENDINGS;
 use crate::processes::Program;
@@ -64,6 +66,7 @@ pub mod glyph {
     pub const LAYOUT: char = '\u{E8A9}';
     pub const WARNING: char = '\u{E7BA}';
     pub const QUIT: char = '\u{E711}';
+    pub const KEYBOARD: char = '\u{E765}';
     pub const UNDO: char = '\u{E7A7}';
 }
 
@@ -109,6 +112,8 @@ pub enum Mode {
     Choose(Setting),
     /// Getting started, shown by itself the first time.
     Setup,
+    /// Waiting for the new keys of a shortcut.
+    Keys(Hotkey),
 }
 
 /// What typed text is for.
@@ -156,6 +161,7 @@ impl Mode {
             Self::Chat => "Ask",
             Self::Setup => "Set up",
             Self::Customize => "Customize",
+            Self::Keys(hotkey) => return Some(format!("Shortcut for {}", hotkey.name())),
             Self::Choose(setting) => setting.name(),
         };
         Some(name.into())
@@ -184,6 +190,7 @@ impl Mode {
             Self::Prompt(Prompt::Design) => "Such as rain on a neon city at night",
             Self::Prompt(Prompt::Agent) => "Command that reads a question and prints its answer",
             Self::Chat => "Ask anything",
+            Self::Keys(_) => "Press the new shortcut",
             Self::Choose(Setting::Background | Setting::Accent) => {
                 "Type to filter, or a color such as #ff8800"
             }
@@ -288,6 +295,8 @@ pub struct Sources {
     pub has_codex: bool,
     /// Whether the launcher starts at sign-in, during setup.
     pub has_autostart: bool,
+    /// The keys in use for each `Hotkey`, if there are any, and what lets go of them.
+    pub hotkeys: [Option<(Shortcut, Option<ShortcutId>)>; 2],
 }
 
 impl Sources {
@@ -324,6 +333,7 @@ impl Sources {
             )],
             Mode::Customize => self.customize(&lower),
             Mode::Setup => self.setup(&lower),
+            Mode::Keys(hotkey) => vec![section("", self.key_choices(*hotkey))],
             Mode::Choose(setting) => vec![section("", self.choices(*setting, query))],
             // Its rows depend on the conversation, which the UI has.
             Mode::Chat => Vec::new(),
@@ -472,6 +482,39 @@ impl Sources {
         ]
     }
 
+    /// The keys in use for `hotkey`, if there are any.
+    pub fn keys(&self, hotkey: Hotkey) -> Option<&Shortcut> {
+        self.hotkeys[hotkey as usize].as_ref().map(|(keys, _)| keys)
+    }
+
+    /// What's wrong with the shortcuts, if another app has the ones the user wants.
+    pub fn taken(&self) -> Option<String> {
+        Hotkey::ALL.into_iter().find_map(|hotkey| {
+            let wanted = hotkey.wanted(&self.shortcuts.keys);
+            let instead = match self.keys(hotkey) {
+                Some(keys) if *keys == wanted => return None,
+                Some(keys) => format!("{} opens {}", keys::label(keys), hotkey.name()),
+                None => format!("Pick another for {}", hotkey.name()),
+            };
+            let wanted = keys::label(&wanted);
+            Some(format!("Another app has {wanted}. {instead}"))
+        })
+    }
+
+    /// What to do instead of pressing new keys for `hotkey`.
+    fn key_choices(&self, hotkey: Hotkey) -> Vec<Row> {
+        let [default, _] = hotkey.defaults();
+        let use_keys = |title: String, keys: &Shortcut| {
+            let action = Action::UseKeys(hotkey, keys.clone());
+            plain(&title, "", glyph::KEYBOARD, action)
+        };
+        let now = self.keys(hotkey);
+        let keep = now.map(|keys| use_keys(format!("Keep {}", keys::label(keys)), keys));
+        let reset = (now != Some(&default))
+            .then(|| use_keys(format!("Go back to {}", keys::label(&default)), &default));
+        keep.into_iter().chain(reset).collect()
+    }
+
     /// Getting started: how the launcher behaves, and an agent for who has one.
     fn setup(&self, query: &str) -> Vec<Section> {
         let command = self.shortcuts.agent.as_ref().map(|a| a.command.as_str());
@@ -535,10 +578,21 @@ impl Sources {
         if name.is_some() {
             agents.push(teach());
         }
+        let keys = |hotkey| self.keys(hotkey).map(keys::label);
+        let shortcut = |hotkey: Hotkey| Row {
+            tag: keys(hotkey).unwrap_or_else(|| "None".into()),
+            ..plain(
+                &format!("Shortcut for {}", hotkey.name()),
+                "",
+                glyph::KEYBOARD,
+                Action::Show(Mode::Keys(hotkey)),
+            )
+        };
+        let opens = keys(Hotkey::Open).map(|keys| format!("{keys} opens it from anywhere"));
         let launcher = vec![
             plain(
-                "Start using Glint",
-                "Alt Space opens it from anywhere",
+                "Start using Figaro",
+                opens.as_deref().unwrap_or("Pick a shortcut for it first"),
                 glyph::SEARCH,
                 Action::Show(Mode::Root),
             ),
@@ -551,6 +605,8 @@ impl Sources {
                     Action::Autostart(!self.has_autostart),
                 )
             },
+            shortcut(Hotkey::Open),
+            shortcut(Hotkey::Emoji),
             plain(
                 "Choose a look",
                 "Themes, colors, animated backgrounds",
@@ -1178,15 +1234,21 @@ fn commands(agent: Option<&str>) -> Vec<Row> {
             Action::Screenshot,
         ),
         plain(
-            "Customize Glint",
+            "Customize Figaro",
             "Themes, animated backgrounds, colors, fonts",
             glyph::COLOR,
             Action::Show(Mode::Customize),
         ),
         plain(
-            "Set up Glint",
-            "Start at sign-in, your look, an AI agent if you want one",
+            "Set up Figaro",
+            "Shortcuts, start at sign-in, your look, an AI agent if you want one",
             glyph::SETTINGS,
+            Action::Show(Mode::Setup),
+        ),
+        plain(
+            "Change shortcuts",
+            "The keys that open Figaro and emoji",
+            glyph::KEYBOARD,
             Action::Show(Mode::Setup),
         ),
         plain(
@@ -1266,7 +1328,7 @@ fn commands(agent: Option<&str>) -> Vec<Row> {
             Action::EmptyBin,
         ),
         plain(
-            "Quit Glint",
+            "Quit Figaro",
             "Closes the launcher until you start it again",
             glyph::QUIT,
             Action::Quit,
@@ -1395,7 +1457,7 @@ fn prompted(prompt: &Prompt, text: &str) -> Vec<Row> {
 /// Teaches agents to customize the launcher.
 fn teach() -> Row {
     plain(
-        "Teach my agents to customize Glint",
+        "Teach my agents to customize Figaro",
         "Adds a skill to Claude Code, Codex and others on this PC",
         glyph::DOWNLOAD,
         Action::TeachAgents,
@@ -1493,7 +1555,7 @@ pub fn crumb(folder: &Path) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use glimmer::fake_glazewm::{monitor, window, workspace};
+    use crate::glazewm::fake::{monitor, window, workspace};
 
     /// Zen open on `Main`, Terminal open on `Dev-stuffs`, Claude and Clipchamp installed.
     pub fn sources() -> Sources {
@@ -1527,7 +1589,7 @@ pub mod tests {
                 entry(r"Documents\glimmer\CLAUDE.md", false),
                 entry(r"Documents\glimmer", true),
             ],
-            snapshot: Some(Snapshot::from_monitors(&monitors.into(), false)),
+            snapshot: Some(Snapshot::from_monitors(&monitors.into())),
             has_claude: true,
             ..Default::default()
         }
@@ -1673,6 +1735,7 @@ pub mod tests {
                 text: text("Best"),
             }],
             agent: None,
+            ..Default::default()
         };
         let root = |query| first(&sources, &Mode::Root, query);
         assert_eq!(

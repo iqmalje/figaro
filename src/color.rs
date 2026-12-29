@@ -226,7 +226,7 @@ pub fn hsl(color: u32) -> String {
 /// another window picks none. Blocks, so it needs its own thread.
 pub fn pick() -> Result<Option<u32>> {
     static CLASS: Once = Once::new();
-    const NAME: PCWSTR = w!("GlintColorPicker");
+    const NAME: PCWSTR = w!("FigaroColorPicker");
     // SAFETY: `picker` outlives the window that points at it, which this thread owns and pumps.
     unsafe {
         CLASS.call_once(|| {

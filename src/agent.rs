@@ -164,7 +164,7 @@ pub fn is_on_path(name: &str) -> bool {
 /// Runs the user's own agent, giving it `question`.
 pub fn run(command: &str, question: &str, folder: &Path) -> Result<String> {
     fs::create_dir_all(folder)?;
-    // shortcut: an agent that never answers is waited for until Glint quits, add a time limit if that comes up.
+    // shortcut: an agent that never answers is waited for until Figaro quits, add a time limit if that comes up.
     let mut child = Command::new("cmd")
         // As it's written, so that its quotes are kept.
         .raw_arg(format!("/D /S /C \"{command}\""))
@@ -191,13 +191,13 @@ pub fn run(command: &str, question: &str, folder: &Path) -> Result<String> {
     Ok(answer)
 }
 
-/// Teaches every agent this user has to customize Glint. Returns their names.
+/// Teaches every agent this user has to customize Figaro. Returns their names.
 pub fn install_skill(home: &Path) -> Result<Vec<&'static str>> {
     let mut taught = Vec::new();
     for (name, folder) in AGENTS {
         let folder = home.join(folder);
         if folder.is_dir() {
-            let folder = folder.join(r"skills\glint-look");
+            let folder = folder.join(r"skills\figaro-look");
             fs::create_dir_all(&folder)?;
             fs::write(folder.join("SKILL.md"), format!("{SKILL}{GUIDE}"))?;
             taught.push(name);
@@ -253,14 +253,14 @@ mod tests {
         assert!(error.to_string().contains("no answer"), "{error}");
     }
 
-    /// Asks the signed-in Claude, or `GLINT_AGENT`, for real. Keeps what it made in `GLINT_DESIGN`, a
+    /// Asks the signed-in Claude, or `FIGARO_AGENT`, for real. Keeps what it made in `FIGARO_DESIGN`, a
     /// folder.
     #[test]
     #[ignore = "uses the user's own agent"]
     fn a_real_agent_designs_an_animated_background() {
-        let folder = std::path::PathBuf::from(std::env::var_os("GLINT_DESIGN").unwrap());
+        let folder = std::path::PathBuf::from(std::env::var_os("FIGARO_DESIGN").unwrap());
         let request = "slow koi pond at night with glowing lily pads, fully animated";
-        let agent = std::env::var("GLINT_AGENT").ok();
+        let agent = std::env::var("FIGARO_AGENT").ok();
         let started = std::time::Instant::now();
         let look = design(request, &Look::default(), agent.as_deref(), &folder).unwrap();
         println!("{:?}: {look:?}", started.elapsed());
@@ -274,8 +274,8 @@ mod tests {
         assert!(install_skill(home.path()).is_err());
         fs::create_dir(home.path().join(".codex")).unwrap();
         assert_eq!(install_skill(home.path()).unwrap(), ["Codex"]);
-        let file = home.path().join(r".codex\skills\glint-look\SKILL.md");
+        let file = home.path().join(r".codex\skills\figaro-look\SKILL.md");
         let skill = fs::read_to_string(file).unwrap();
-        assert!(skill.starts_with("---\nname: glint-look\n") && skill.contains("fn paint("));
+        assert!(skill.starts_with("---\nname: figaro-look\n") && skill.contains("fn paint("));
     }
 }

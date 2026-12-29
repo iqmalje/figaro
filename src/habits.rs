@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::search::{loose, score};
 use crate::store;
 
-/// Where habits are kept, in Glint's folder.
+/// Where habits are kept, in Figaro's folder.
 pub const FILE: &str = "habits";
 /// Where the ones for emoji are, apart, so that a search for one doesn't weaken a search for the other.
 pub const EMOJI_FILE: &str = "emoji-habits";

@@ -20,7 +20,7 @@ use rune_fx::{
 use crate::look::{Edge, Hex, Look, Scene};
 use crate::shader::{Brush, Paint, fits};
 use crate::style::{SHADOW, tamed};
-use crate::ui::Glint;
+use crate::ui::Figaro;
 
 /// Marks the places the view leaves for each effect.
 pub const SCENE: u32 = 1;
@@ -29,7 +29,7 @@ pub const PICKED: u32 = 3;
 
 /// The side of the picture an effect is first drawn into, in pixels.
 const TRIAL: u32 = 64;
-/// The most time one frame may move effects on, so they don't jump after Glint was hidden.
+/// The most time one frame may move effects on, so they don't jump after Figaro was hidden.
 const MAX_STEP: f64 = 0.1;
 
 /// How long an effect takes to appear once it's built.
@@ -44,7 +44,7 @@ struct Built<T> {
 
 impl<T: Send + Sync + 'static> Built<T> {
     /// Starts building. `app` is told to draw again when it's done; without one, this waits.
-    fn start(app: Option<&AppHandle<Glint>>, build: impl FnOnce() -> T + Send + 'static) -> Self {
+    fn start(app: Option<&AppHandle<Figaro>>, build: impl FnOnce() -> T + Send + 'static) -> Self {
         let result = Arc::new(OnceLock::new());
         match app.cloned() {
             None => {
@@ -97,7 +97,7 @@ struct Layer {
 /// Draws the effects.
 pub struct Effects {
     /// To draw again once something is built. Without it, drawing waits for that.
-    app: Option<AppHandle<Glint>>,
+    app: Option<AppHandle<Figaro>>,
     resources: Option<Resources>,
     /// Seconds the effects have run, at the look's speed.
     time: f32,
@@ -107,7 +107,7 @@ pub struct Effects {
 
 impl Effects {
     /// Draws for `app`'s window, or for a picture without one.
-    pub fn new(app: Option<AppHandle<Glint>>) -> Self {
+    pub fn new(app: Option<AppHandle<Figaro>>) -> Self {
         Self {
             app,
             resources: None,
@@ -154,8 +154,8 @@ fn build(
     fx
 }
 
-impl Compositor<Glint> for Effects {
-    fn render(&mut self, frame: &mut Frame<'_, Glint>) {
+impl Compositor<Figaro> for Effects {
+    fn render(&mut self, frame: &mut Frame<'_, Figaro>) {
         let is_still = frame.rt.system_reduced_motion();
         let look = frame.rt.state.look();
         let step = frame.dt.min(MAX_STEP) as f32;

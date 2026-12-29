@@ -5,10 +5,14 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use rune::Shortcut;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
+
+use crate::keys;
 
 /// The file's first contents.
-const STARTER: &str = r#"# Glint's shortcuts. Changes apply the next time Glint opens.
+const STARTER: &str = r#"# Figaro's shortcuts. Changes apply the next time Figaro opens.
 
 # Quicklinks: type the key, a space and what to look for, such as "gh rune".
 # Without {query} it opens a page, file or folder.
@@ -39,9 +43,14 @@ open = "https://www.google.com/maps/search/{query}"
 
 # Who answers questions and designs looks. Claude does unless this is set. The command gets the
 # question on its input and prints its answer. An empty one turns off everything that needs AI.
-# "Set up Glint" fills this in.
+# "Set up Figaro" fills this in.
 # [agent]
 # command = "codex exec --skip-git-repo-check --sandbox read-only -"
+
+# The keys that work from any app. "Set up Figaro" fills these in.
+# [keys]
+# open = "alt+space"
+# emoji = "alt+semicolon"
 "#;
 
 /// A place to open, or to search.
@@ -90,6 +99,24 @@ pub struct Agent {
     pub command: String,
 }
 
+/// The shortcuts that work from any app, where they aren't the default.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Keys {
+    #[serde(deserialize_with = "read_keys")]
+    pub open: Option<Shortcut>,
+    #[serde(deserialize_with = "read_keys")]
+    pub emoji: Option<Shortcut>,
+}
+
+/// Reads one shortcut, such as "alt+space".
+fn read_keys<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Shortcut>, D::Error> {
+    let text = String::deserialize(from)?;
+    let shortcut: Shortcut = text.parse().map_err(D::Error::custom)?;
+    keys::check(&shortcut).map_err(D::Error::custom)?;
+    Ok(Some(shortcut))
+}
+
 /// Everything in the file.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -101,6 +128,7 @@ pub struct Shortcuts {
     #[serde(rename = "snippet")]
     pub snippets: Vec<Snippet>,
     pub agent: Option<Agent>,
+    pub keys: Keys,
 }
 
 impl Shortcuts {
@@ -165,35 +193,60 @@ pub fn add(file: &Path, table: &str, fields: [(&str, &str); 2]) -> Result<()> {
     Ok(())
 }
 
-/// Makes `command` the agent, nobody if it's empty, or Claude without one, and leaves the rest of the file as it is.
+/// Makes `command` the agent, nobody if it's empty, or Claude without one.
 pub fn set_agent(file: &Path, command: Option<&str>) -> Result<()> {
-    let old = fs::read_to_string(file).context("couldn't read it")?;
     let agent = command.map(|command| Agent {
         command: command.into(),
     });
-    let wanted = Shortcuts {
-        agent,
-        ..parse(&old)?
-    };
+    let fields = [("command", command.map(String::from))];
+    rewrite(file, "agent", &fields, |all| all.agent = agent)
+}
+
+/// Keeps the shortcuts that work from any app.
+pub fn set_keys(file: &Path, keys: &Keys) -> Result<()> {
+    let text = |keys: &Option<Shortcut>| keys.as_ref().map(Shortcut::to_string);
+    let fields = [("open", text(&keys.open)), ("emoji", text(&keys.emoji))];
+    rewrite(file, "keys", &fields, |all| all.keys = keys.clone())
+}
+
+/// Gives `[table]` these fields and leaves the rest of the file as it is. `change` does the same to
+/// what the file means.
+fn rewrite(
+    file: &Path,
+    table: &str,
+    fields: &[(&str, Option<String>)],
+    change: impl FnOnce(&mut Shortcuts),
+) -> Result<()> {
+    let old = fs::read_to_string(file).context("couldn't read it")?;
+    let mut wanted = parse(&old)?;
+    change(&mut wanted);
+    let header = format!("[{table}]");
     let mut is_inside = false;
     let mut text = String::new();
     for line in old.split_inclusive('\n') {
         let start = line.trim_start();
         if start.starts_with('[') {
-            is_inside = start.trim_end() == "[agent]";
+            is_inside = start.trim_end() == header;
         }
-        let is_old = is_inside && (start.starts_with("[agent]") || start.starts_with("command"));
-        if !is_old {
+        let is_field = || {
+            let name = start.split('=').next().unwrap_or_default().trim_end();
+            fields.iter().any(|(field, _)| *field == name)
+        };
+        if !(is_inside && (start.starts_with('[') || is_field())) {
             text.push_str(line);
         }
     }
-    if let Some(command) = command {
-        let command = toml::Value::String(command.into());
-        text = format!("{}\n\n[agent]\ncommand = {command}\n", text.trim_end());
+    let lines: String = fields
+        .iter()
+        .filter_map(|(name, value)| Some((name, value.clone()?)))
+        .map(|(name, value)| format!("{name} = {}\n", toml::Value::String(value)))
+        .collect();
+    if !lines.is_empty() {
+        text = format!("{}\n\n{header}\n{lines}", text.trim_end());
     }
     // It may be written in a way this doesn't know. Better to say so than to break it.
     let is_right = parse(&text).is_ok_and(|now| now == wanted);
-    ensure!(is_right, "change [agent] in glint.toml yourself");
+    ensure!(is_right, "change {header} in figaro.toml yourself");
     fs::write(file, text).context("couldn't write it")
 }
 
@@ -213,7 +266,7 @@ mod tests {
     #[test]
     fn the_starter_works_and_grows() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("glint.toml");
+        let file = dir.path().join("figaro.toml");
         let start = load(&file).unwrap();
         assert_eq!(start.links.len(), 3);
         assert_eq!(
@@ -241,7 +294,7 @@ mod tests {
     #[test]
     fn an_agent_is_linked_and_unlinked_without_touching_the_rest() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("glint.toml");
+        let file = dir.path().join("figaro.toml");
         let before = load(&file).unwrap();
         assert_eq!(before.agent_name(true).as_deref(), Some("Claude"));
         assert_eq!(before.agent_name(false), None);
@@ -265,5 +318,30 @@ mod tests {
         fs::write(&file, odd).unwrap();
         assert!(set_agent(&file, None).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), odd);
+    }
+
+    #[test]
+    fn keys_are_kept_beside_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("figaro.toml");
+        assert_eq!(load(&file).unwrap().keys, Keys::default());
+        set_agent(&file, Some("pi")).unwrap();
+        let mut keys = Keys::default();
+        for (open, emoji) in [("ctrl+k", None), ("super+f1", Some("ctrl+alt+semicolon"))] {
+            keys.open = Some(open.parse().unwrap());
+            keys.emoji = emoji.map(|keys| keys.parse().unwrap());
+            set_keys(&file, &keys).unwrap();
+            assert_eq!(load(&file).unwrap().keys, keys);
+        }
+        set_agent(&file, None).unwrap();
+        assert_eq!(load(&file).unwrap().keys, keys);
+        set_keys(&file, &Keys::default()).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text.trim_end(), STARTER.trim_end());
+
+        for wrong in ["alt+nothing", "k", "ctrl+c", ""] {
+            let error = parse(&format!("\n[keys]\nopen = '{wrong}'\n")).unwrap_err();
+            assert!(error.to_string().starts_with("line 3"), "{error}");
+        }
     }
 }

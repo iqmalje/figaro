@@ -1,4 +1,4 @@
-//! How Glint looks: a small file of choices, ready-made ones, and every way to change them.
+//! How Figaro looks: a small file of choices, ready-made ones, and every way to change them.
 
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::shader::ENDING;
 
-/// The look in use, in Glint's folder.
+/// The look in use, in Figaro's folder.
 pub const FILE: &str = "look.toml";
-/// The folder of custom backgrounds, in Glint's.
+/// The folder of custom backgrounds, in Figaro's.
 pub const BACKGROUNDS: &str = "backgrounds";
-/// The looks the user saved, in Glint's folder.
+/// The looks the user saved, in Figaro's folder.
 const SAVED: &str = "looks.toml";
 /// The most colours a background uses.
 const MAX_COLORS: usize = 5;
@@ -149,7 +149,7 @@ pub struct Look {
     pub shader: Option<String>,
 }
 
-/// What the user has to choose from besides what Glint comes with.
+/// What the user has to choose from besides what Figaro comes with.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Library {
     /// Saved looks, newest first.
@@ -162,7 +162,7 @@ impl Default for Look {
     /// Glimmer's look.
     fn default() -> Self {
         Self {
-            name: "Glint".into(),
+            name: "Figaro".into(),
             background: Hex(0x1b2029),
             accent: None,
             colors: hexes(&[0x16c79a, 0x3b6cff, 0xa23bff]),
@@ -471,7 +471,7 @@ const PALETTES: &[(&str, &[u32])] = &[
     ("Silver", &[0x15171c, 0x3a3f4b, 0x8a93a3, 0xe9ecf0]),
 ];
 
-/// The looks Glint comes with.
+/// The looks Figaro comes with.
 fn themes() -> Vec<Look> {
     let theme = |name: &str, background, accent, colors: &[u32], scene, edge| Look {
         name: name.into(),
@@ -706,7 +706,7 @@ mod tests {
             assert_eq!(Look::parse(&look.write().unwrap()).unwrap(), look);
         }
         // For drawing every one with `look preview`.
-        if let Some(folder) = std::env::var_os("GLINT_THEMES") {
+        if let Some(folder) = std::env::var_os("FIGARO_THEMES") {
             for look in themes() {
                 let file = Path::new(&folder).join(format!("{}.toml", look.name));
                 fs::write(file, look.write().unwrap()).unwrap();

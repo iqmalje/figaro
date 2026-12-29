@@ -9,12 +9,13 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::glazewm::{self, GlazeWm};
+use crate::icons::{self, Icons};
 use anyhow::Result;
-use glimmer::BridgeEvent;
-use glimmer::icons::{self, Icons};
 use rune::{
-    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx,
-    col, el, row, spacer, text_input,
+    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, PhysicalInput, PhysicalKeyCode, Pixels,
+    ScrollSpec, Shortcut, ShortcutError, ShortcutId, SurfaceFit, TextEdit, Tx, col, el, row,
+    spacer, text_input,
 };
 
 use crate::actions::{self, Action};
@@ -24,6 +25,7 @@ use crate::chat::{self, Chat, News, SignIn, Turn};
 use crate::clipboard::{self, Clip, Content};
 use crate::files::{self, Entry, Preview};
 use crate::habits;
+use crate::keys::{self, Hotkey};
 use crate::look::{self, Look, Scene};
 use crate::rows::{Icon, Mode, Prompt, Row, Section, Sources, glyph, plain, section};
 use crate::shortcuts;
@@ -62,7 +64,7 @@ const STALE: Duration = Duration::from_secs(30);
 const FOLLOW: Duration = Duration::from_secs(1);
 /// How long the launcher takes to leave the screen before a colour is picked from it.
 const VANISH: Duration = Duration::from_millis(150);
-/// How long Glint stays hidden before it gives memory back. The next opening takes about a frame
+/// How long Figaro stays hidden before it gives memory back. The next opening takes about a frame
 /// longer, so not while it's in use.
 const REST: Duration = Duration::from_secs(60);
 /// Launched apps remembered.
@@ -121,7 +123,7 @@ struct Place {
 }
 
 /// The launcher.
-pub struct Glint {
+pub struct Figaro {
     query: TextEdit,
     mode: Mode,
     /// The picked row, counted across sections.
@@ -165,15 +167,17 @@ pub struct Glint {
     /// Where the look, saved looks and backgrounds are kept, if anywhere.
     pub folder: Option<PathBuf>,
     /// The window, absent in headless tests.
-    pub window: Option<AppHandle<Glint>>,
+    pub window: Option<AppHandle<Figaro>>,
     /// The window's native handle, 0 until it exists.
     pub native: Rc<Cell<u64>>,
     /// Sends GlazeWM commands.
-    pub glazewm: Option<Rc<glimmer::Core>>,
+    pub glazewm: Option<GlazeWm>,
     /// A command for a window, sent once GlazeWM has it focused.
     waiting: Option<(u64, String, Instant)>,
     /// Where the clipboard history goes to be saved.
     pub save_clips: Option<Sender<Vec<Clip>>>,
+    /// The keys held down to become a shortcut.
+    held: Option<Shortcut>,
     /// The user's quicklinks, aliases and snippets, if they're kept.
     pub shortcuts_file: Option<PathBuf>,
     /// Asks the background thread to refresh apps and files.
@@ -204,10 +208,10 @@ pub struct Glint {
     behind: u64,
 }
 
-impl Default for Glint {
+impl Default for Figaro {
     /// An empty launcher with no window or background work.
     fn default() -> Self {
-        let mut glint = Self {
+        let mut figaro = Self {
             query: TextEdit::new(""),
             mode: Mode::Root,
             picked: 0,
@@ -239,6 +243,7 @@ impl Default for Glint {
             glazewm: None,
             waiting: None,
             save_clips: None,
+            held: None,
             shortcuts_file: None,
             refresh: None,
             refreshed: Instant::now(),
@@ -255,18 +260,24 @@ impl Default for Glint {
             position_file: None,
             behind: 0,
         };
-        glint.query.focused = true;
-        glint.search();
-        glint
+        figaro.query.focused = true;
+        figaro.search();
+        figaro
     }
 }
 
-impl Glint {
+impl Figaro {
     /// Shows a fresh launcher on the monitor with the pointer, or hides it if it's open.
     pub fn toggle(&mut self, tx: &mut Tx) {
         tracing::debug!("hotkey, shown: {}", self.shown_at.is_some());
-        if self.shown_at.is_some() {
-            return self.hide();
+        if self.is_shown() {
+            if self.is_out_of_focus() {
+                return actions::focus(self.native.get());
+            }
+            return match self.mode {
+                Mode::Keys(hotkey) => self.reuse_keys(hotkey, Hotkey::Open, tx),
+                _ => self.hide(),
+            };
         }
         self.is_emoji_only = false;
         // A conversation is still there when the launcher comes back.
@@ -282,6 +293,15 @@ impl Glint {
     /// Shows the emoji beside the text cursor, or in the launcher if it's open, or hides them.
     pub fn toggle_emoji(&mut self, tx: &mut Tx) {
         let is_shown = self.is_shown();
+        if is_shown && self.is_out_of_focus() {
+            actions::focus(self.native.get());
+            if self.mode == Mode::Emoji {
+                return;
+            }
+        }
+        if is_shown && let Mode::Keys(hotkey) = self.mode {
+            return self.reuse_keys(hotkey, Hotkey::Emoji, tx);
+        }
         if is_shown && self.mode == Mode::Emoji {
             return self.hide();
         }
@@ -295,6 +315,13 @@ impl Glint {
         if !is_shown {
             self.open(true);
         }
+    }
+
+    /// Whether it's open but another window gets the typing, as when Windows didn't let it take the
+    /// focus at sign-in.
+    fn is_out_of_focus(&self) -> bool {
+        let native = self.native.get();
+        native != 0 && !self.is_pasting && clipboard::front() != native
     }
 
     /// Shows the launcher as it is, as the strip if `is_strip`.
@@ -330,10 +357,11 @@ impl Glint {
             // Not `open()`: it takes the focus with a fake Alt press, which AutoHotkey's Alt hotkeys
             // swallow. The update runs right after the window shows.
             window.show();
-            let native = self.native.get();
             let again = window.clone();
             window.update(move |_, _| {
                 again.update(move |s, _| {
+                    // The first time, the window only exists by now.
+                    let native = s.native.get();
                     actions::focus(native);
                     // The strip has its own place each time, so dragging it isn't remembered.
                     s.opened_at = actions::position(native).filter(|_| !s.is_strip);
@@ -342,7 +370,7 @@ impl Glint {
         }
     }
 
-    /// Gives memory back once Glint has been hidden for `REST`.
+    /// Gives memory back once Figaro has been hidden for `REST`.
     pub fn rest(&mut self) {
         self.hidden_at = Instant::now();
         let (Some(window), hidden_at) = (self.window.clone(), self.hidden_at) else {
@@ -450,14 +478,168 @@ impl Glint {
             return;
         };
         self.sources.mistake = None;
+        let before = self.sources.shortcuts.keys.clone();
         match shortcuts::load(file) {
             Ok(shortcuts) => self.sources.shortcuts = shortcuts,
             Err(e) => {
-                let mistake = format!("Mistake in glint.toml, {e}");
+                let mistake = format!("Mistake in figaro.toml, {e}");
                 self.notice = Some(mistake.clone());
                 self.sources.mistake = Some(mistake);
             }
         }
+        self.register_keys();
+        // Otherwise it's been said already.
+        if before != self.sources.shortcuts.keys && self.notice.is_none() {
+            self.notice = self.sources.taken();
+        }
+    }
+
+    /// Asks Windows for the shortcuts the user wants, or for others where another app has those.
+    fn register_keys(&mut self) {
+        let wanted = |s: &Self, hotkey: Hotkey| hotkey.wanted(&s.sources.shortcuts.keys);
+        let is_wrong =
+            |s: &Self, hotkey: &Hotkey| s.sources.keys(*hotkey) != Some(&wanted(s, *hotkey));
+        let wrong: Vec<_> = Hotkey::ALL
+            .into_iter()
+            .filter(|h| is_wrong(self, h))
+            .collect();
+        // All of them first, so two can swap.
+        let old: Vec<_> = wrong.iter().map(|h| self.release_keys(*h)).collect();
+        for (hotkey, old) in wrong.into_iter().zip(old) {
+            let first = [wanted(self, hotkey)].into_iter().chain(old);
+            let candidates = first.chain(hotkey.defaults());
+            let found = keys::first_free(candidates, |keys| self.register(hotkey, keys));
+            self.sources.hotkeys[hotkey as usize] = found;
+        }
+    }
+
+    /// Has `keys` do what `hotkey` says from any app.
+    fn register(
+        &self,
+        hotkey: Hotkey,
+        keys: &Shortcut,
+    ) -> Result<Option<ShortcutId>, ShortcutError> {
+        let press = match hotkey {
+            Hotkey::Open => Self::toggle,
+            Hotkey::Emoji => Self::toggle_emoji,
+        };
+        let window = self.window.as_ref();
+        window
+            .map(|window| window.register_shortcut(keys.clone(), press))
+            .transpose()
+    }
+
+    /// Lets other apps have the keys of `hotkey`, and returns them.
+    fn release_keys(&mut self, hotkey: Hotkey) -> Option<Shortcut> {
+        let (keys, id) = self.sources.hotkeys[hotkey as usize].take()?;
+        self.unregister(id);
+        Some(keys)
+    }
+
+    /// Lets go of one registration.
+    fn unregister(&self, id: Option<ShortcutId>) {
+        if let (Some(window), Some(id)) = (&self.window, id)
+            && let Err(e) = window.unregister_shortcut(id)
+        {
+            tracing::warn!("couldn't let go of a shortcut: {e}");
+        }
+    }
+
+    /// Takes the keys of `pressed`, which only arrive as a shortcut, for `hotkey`.
+    fn reuse_keys(&mut self, hotkey: Hotkey, pressed: Hotkey, tx: &mut Tx) {
+        if let Some(keys) = self.sources.keys(pressed).cloned() {
+            self.use_keys(hotkey, keys, tx);
+        }
+    }
+
+    /// Has `keys` be the shortcut for `hotkey` from now on, or says why they can't.
+    fn use_keys(&mut self, hotkey: Hotkey, keys: Shortcut, tx: &mut Tx) {
+        let label = keys::label(&keys);
+        match self.try_keys(hotkey, keys) {
+            Ok(()) => {
+                self.surface(true, tx);
+                self.notice = Some(format!("{label} opens {} from now on", hotkey.name()));
+            }
+            Err(why) => self.notice = Some(why),
+        }
+    }
+
+    /// Registers and saves `keys` for `hotkey`. If that fails, nothing changes.
+    fn try_keys(&mut self, hotkey: Hotkey, keys: Shortcut) -> Result<(), String> {
+        keys::check(&keys)?;
+        let label = keys::label(&keys);
+        let mut others = Hotkey::ALL.into_iter().filter(|h| *h != hotkey);
+        if let Some(other) = others.find(|h| self.sources.keys(*h) == Some(&keys)) {
+            return Err(format!("{label} is for {} already", other.name()));
+        }
+        let is_new = self.sources.keys(hotkey) != Some(&keys);
+        let id = match is_new {
+            true => self.register(hotkey, &keys).map_err(|e| match e {
+                ShortcutError::Conflict => format!("Another app has {label}. Press something else"),
+                e => format!("Can't use {label}: {e}"),
+            })?,
+            false => None,
+        };
+        let mut all = self.sources.shortcuts.keys.clone();
+        let [default, _] = hotkey.defaults();
+        let chosen = (keys != default).then(|| keys.clone());
+        match hotkey {
+            Hotkey::Open => all.open = chosen,
+            Hotkey::Emoji => all.emoji = chosen,
+        }
+        if let Some(file) = &self.shortcuts_file
+            && let Err(e) = shortcuts::set_keys(file, &all)
+        {
+            self.unregister(id);
+            return Err(format!("Not saved: {e:#}"));
+        }
+        self.sources.shortcuts.keys = all;
+        if is_new {
+            self.release_keys(hotkey);
+            self.sources.hotkeys[hotkey as usize] = Some((keys, id));
+        }
+        Ok(())
+    }
+
+    /// Takes the keys pressed for a new shortcut. Returns whether they were used.
+    fn physical_key(&mut self, input: &PhysicalInput, tx: &mut Tx) -> bool {
+        let Mode::Keys(hotkey) = self.mode else {
+            self.held = None;
+            return false;
+        };
+        let PhysicalInput::Key {
+            key, mods, pressed, ..
+        } = *input
+        else {
+            return false;
+        };
+        if !pressed {
+            // Not before: a key still held would press the shortcut it just became.
+            return match self.held.take_if(|keys| keys.physical_key() == key) {
+                Some(keys) => {
+                    self.use_keys(hotkey, keys, tx);
+                    true
+                }
+                None => false,
+            };
+        }
+        // Escape, Enter and the arrows still work by themselves.
+        let is_plain = !(mods.ctrl || mods.alt || mods.logo);
+        let moves = [
+            PhysicalKeyCode::Escape,
+            PhysicalKeyCode::Enter,
+            PhysicalKeyCode::ArrowUp,
+            PhysicalKeyCode::ArrowDown,
+        ];
+        if is_plain && moves.contains(&key) {
+            return false;
+        }
+        match Shortcut::from_physical_key(key, mods) {
+            Ok(keys) => self.held = Some(keys),
+            // A modifier, so far.
+            Err(_) => return false,
+        }
+        true
     }
 
     /// Saves an entry in the user's shortcuts.
@@ -482,7 +664,7 @@ impl Glint {
         self.load_shortcuts();
         self.notice = Some(match saved {
             Ok(()) => match command {
-                Some("") => "AI is off. Set up Glint turns it on again".into(),
+                Some("") => "AI is off. Set up Figaro turns it on again".into(),
                 Some(_) => "Saved. Your agent answers from now on".into(),
                 None => "Claude answers from now on".into(),
             },
@@ -491,10 +673,16 @@ impl Glint {
         self.search();
     }
 
-    /// Shows how to get started, the first time the launcher runs.
-    pub fn welcome(&mut self, tx: &mut Tx) {
-        self.go(Mode::Setup, tx);
-        self.open(false);
+    /// Gets the shortcuts ready. Shows how to get started the first time the launcher runs, and
+    /// whenever another app has one of its shortcuts.
+    pub fn start(&mut self, is_new: bool, tx: &mut Tx) {
+        self.load_shortcuts();
+        let taken = self.sources.taken();
+        if is_new || taken.is_some() {
+            self.go(Mode::Setup, tx);
+            self.open(false);
+            self.notice = taken.or(self.notice.take());
+        }
     }
 
     /// The look to draw.
@@ -886,9 +1074,9 @@ impl Glint {
     }
 
     /// Takes news from GlazeWM.
-    pub fn apply(&mut self, event: BridgeEvent) {
+    pub fn apply(&mut self, event: glazewm::Event) {
         match event {
-            BridgeEvent::Snapshot(snapshot) => {
+            glazewm::Event::Snapshot(snapshot) => {
                 for window in snapshot
                     .monitors
                     .iter()
@@ -915,8 +1103,7 @@ impl Glint {
                     }
                 }
             }
-            BridgeEvent::Exiting => self.sources.snapshot = None,
-            _ => return,
+            glazewm::Event::Exiting => self.sources.snapshot = None,
         }
         self.search();
     }
@@ -1216,7 +1403,8 @@ impl Glint {
                 | Mode::Confirm(..)
                 | Mode::MoveFile(_)
                 | Mode::MoveWindow(_)
-                | Mode::Choose(_)),
+                | Mode::Choose(_)
+                | Mode::Keys(_)),
             ) => return self.dig(mode, tx),
             Action::Show(mode) => return self.go(mode, tx),
             Action::Type(text) => {
@@ -1302,6 +1490,7 @@ impl Glint {
                 self.surface(true, tx);
                 return self.use_agent(command.as_deref());
             }
+            Action::UseKeys(hotkey, keys) => return self.use_keys(hotkey, keys, tx),
             Action::Autostart(is_on) => {
                 let work = move || Ok(actions::set_autostart(is_on));
                 self.wait_for("One moment…", work, |s, result| {
@@ -1544,7 +1733,7 @@ fn picture(width: u32, height: u32, rgba: Vec<u8>) -> Pixels {
 }
 
 /// The app's window spec.
-pub fn app_spec() -> AppSpec<Glint> {
+pub fn app_spec() -> AppSpec<Figaro> {
     AppSpec {
         #[cfg(debug_assertions)]
         scenes: &[
@@ -1595,6 +1784,7 @@ pub fn app_spec() -> AppSpec<Glint> {
                 s.sources.has_autostart = actions::has_autostart();
                 scene(s, Mode::Setup, "");
             }),
+            ("keys", |s| scene(s, Mode::Keys(Hotkey::Open), "")),
             ("clipboard", |s| {
                 for text in [
                     "Meeting moved to 3 pm",
@@ -1606,19 +1796,17 @@ pub fn app_spec() -> AppSpec<Glint> {
                 scene(s, Mode::Clipboard, "");
             }),
         ],
-        ..AppSpec::new("Glint", SIZE, Glint::default, view)
+        ..AppSpec::new("Figaro", SIZE, Figaro::default, view)
     }
 }
 
 /// Fills the launcher with this PC's real apps, files and windows, to render it headless:
 /// `cargo run -- --snap out.png --scene files`.
 #[cfg(debug_assertions)]
-fn scene(s: &mut Glint, mode: Mode, query: &str) {
+fn scene(s: &mut Figaro, mode: Mode, query: &str) {
     crate::apps::init_com();
     let (send, events) = std::sync::mpsc::channel();
-    let bridge = glimmer::start(glimmer::bridge::url_from_env(), move |event| {
-        drop(send.send(event))
-    });
+    let bridge = glazewm::start(glazewm::URL.into(), move |event| drop(send.send(event)));
     if let Ok(event) = events.recv_timeout(Duration::from_secs(2)) {
         s.apply(event);
     }
@@ -1628,6 +1816,11 @@ fn scene(s: &mut Glint, mode: Mode, query: &str) {
     s.shortcuts_file = Some(crate::shortcuts_file());
     s.load_shortcuts();
     s.sources.workspaces = crate::workspaces();
+    // A picture doesn't take the keys.
+    s.sources.hotkeys = Hotkey::ALL.map(|hotkey| {
+        let [keys, _] = hotkey.defaults();
+        Some((keys, None))
+    });
     s.rates = crate::world::saved_rates(&crate::rates_file()).0;
     if let Mode::Files(folder) = &mode {
         s.sources.folder = files::list(folder).unwrap_or_default();
@@ -1653,7 +1846,7 @@ fn scene(s: &mut Glint, mode: Mode, query: &str) {
 }
 
 /// The whole window: the panel with room for its shadow.
-fn view(s: &Glint, cx: &mut Cx<Glint>) -> El {
+fn view(s: &Figaro, cx: &mut Cx<Figaro>) -> El {
     let picture = match &s.asset {
         Some((source, Asset::Picture(picture)))
             if Source::of(s.look()).as_ref() == Some(source) =>
@@ -1699,7 +1892,7 @@ fn view(s: &Glint, cx: &mut Cx<Glint>) -> El {
 }
 
 /// Every emoji found, in rows.
-fn grid(s: &Glint, st: &Style) -> El {
+fn grid(s: &Figaro, st: &Style) -> El {
     let mut grid = col()
         .key("grid")
         .grow(1.0)
@@ -1732,7 +1925,7 @@ fn grid(s: &Glint, st: &Style) -> El {
 }
 
 /// The search field, after the current folder or list's name.
-fn search_bar(s: &Glint, st: &Style) -> El {
+fn search_bar(s: &Figaro, st: &Style) -> El {
     let (name, hint) = (s.mode.name(), s.mode.hint());
     let (font, line, glass) = if s.is_strip {
         (15.0, 22.0, 14.0)
@@ -1748,9 +1941,10 @@ fn search_bar(s: &Glint, st: &Style) -> El {
         .min_w(0.0)
         .color(st.ink)
         .placeholder(hint, st.dim)
-        .on_edit(|s: &mut Glint| &mut s.query)
-        .on_input_key(Glint::key)
-        .on_input_change(Glint::typed);
+        .on_edit(|s: &mut Figaro| &mut s.query)
+        .on_physical_input(Figaro::physical_key)
+        .on_input_key(Figaro::key)
+        .on_input_change(Figaro::typed);
     let mut bar = row()
         .h(if s.is_strip { STRIP_SEARCH_H } else { SEARCH_H })
         .w_full()
@@ -1768,7 +1962,7 @@ fn search_bar(s: &Glint, st: &Style) -> El {
                 .py(5.0)
                 .radius(st.radius)
                 .fill(st.tint(0.12))
-                .on_press_tx(|s: &mut Glint, tx| s.back(tx))
+                .on_press_tx(|s: &mut Figaro, tx| s.back(tx))
                 .child(st.label(name, 12.0, 600.0, st.ink)),
         );
     }
@@ -1784,7 +1978,7 @@ fn search_bar(s: &Glint, st: &Style) -> El {
 }
 
 /// The answer, if any, and every section.
-fn list(s: &Glint, st: &Style) -> El {
+fn list(s: &Figaro, st: &Style) -> El {
     let mut list = col()
         .key("list")
         .grow(1.0)
@@ -1908,7 +2102,7 @@ fn pickable(item: &Row, index: usize, st: &Style) -> El {
         .label(item.title.clone())
         .radius(st.radius)
         .hover_fill(st.tint(0.06))
-        .on_press_tx(move |s: &mut Glint, tx| {
+        .on_press_tx(move |s: &mut Figaro, tx| {
             s.picked = index;
             if let Some(action) = s.row().map(|r| r.action.clone()) {
                 s.run(action, tx);
@@ -1917,7 +2111,7 @@ fn pickable(item: &Row, index: usize, st: &Style) -> El {
 }
 
 /// One row.
-fn line(s: &Glint, item: &Row, index: usize, st: &Style) -> El {
+fn line(s: &Figaro, item: &Row, index: usize, st: &Style) -> El {
     let picked_ink = st.picked_ink.filter(|_| index == s.picked);
     let mut line = pickable(item, index, st)
         .h(st.row_h)
@@ -1945,7 +2139,7 @@ fn line(s: &Glint, item: &Row, index: usize, st: &Style) -> El {
 }
 
 /// The picture beside a row.
-fn row_icon(s: &Glint, icon: &Icon, index: usize, st: &Style, ink: Color) -> El {
+fn row_icon(s: &Figaro, icon: &Icon, index: usize, st: &Style, ink: Color) -> El {
     const SIDE: f32 = 22.0;
     let picture = match icon {
         Icon::Glyph(g) => {
@@ -1993,7 +2187,7 @@ fn row_icon(s: &Glint, icon: &Icon, index: usize, st: &Style, ink: Color) -> El 
 }
 
 /// The picked file or copy's contents and details.
-fn preview(s: &Glint, st: &Style) -> El {
+fn preview(s: &Figaro, st: &Style) -> El {
     let content = match &s.picture {
         Some(pixels) => el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit),
         None => mono_text(&s.preview.text, st),
@@ -2030,7 +2224,7 @@ fn mono_text(text: &str, st: &Style) -> El {
 }
 
 /// The workspaces, and what the keys do.
-fn footer(s: &Glint, st: &Style) -> El {
+fn footer(s: &Figaro, st: &Style) -> El {
     let mut bar = row().h(FOOTER_H).w_full().px(10.0).gap(6.0).items_center();
     let target = s.row().and_then(|r| match r.action {
         Action::Focus(handle) => Some(handle),
@@ -2138,8 +2332,8 @@ mod tests {
     use rune::{Env, Mods, Runtime};
 
     /// A headless launcher over the sample sources.
-    fn launcher() -> Runtime<Glint> {
-        let mut state = Glint {
+    fn launcher() -> Runtime<Figaro> {
+        let mut state = Figaro {
             sources: crate::rows::tests::sources(),
             ..Default::default()
         };
@@ -2158,7 +2352,7 @@ mod tests {
     }
 
     /// Presses a key, with Ctrl if `ctrl`.
-    fn press(rt: &mut Runtime<Glint>, key: Key, ctrl: bool) {
+    fn press(rt: &mut Runtime<Figaro>, key: Key, ctrl: bool) {
         rt.key(KeyEvent {
             key,
             mods: Mods {
@@ -2171,7 +2365,7 @@ mod tests {
     }
 
     /// Types text into the search field.
-    fn type_text(rt: &mut Runtime<Glint>, text: &str) {
+    fn type_text(rt: &mut Runtime<Figaro>, text: &str) {
         for c in text.chars() {
             press(rt, Key::Text(c.to_string()), false);
         }
@@ -2197,12 +2391,12 @@ mod tests {
         let first = rt.state.hidden_at;
         assert!(rt.state.is_hidden_since(first));
         rt.state.open(false);
-        let glint = &mut rt.state;
-        assert!(!glint.is_hidden_since(first), "it's open");
+        let figaro = &mut rt.state;
+        assert!(!figaro.is_hidden_since(first), "it's open");
         thread::sleep(Duration::from_millis(1));
-        glint.hide();
-        assert!(!glint.is_hidden_since(first), "it was open in between");
-        assert!(glint.is_hidden_since(glint.hidden_at));
+        figaro.hide();
+        assert!(!figaro.is_hidden_since(first), "it was open in between");
+        assert!(figaro.is_hidden_since(figaro.hidden_at));
     }
 
     #[test]
@@ -2210,7 +2404,7 @@ mod tests {
         let mut rt = launcher();
         type_text(&mut rt, "cl");
         while rt.frame(1.0 / 120.0) {}
-        let box_y = |rt: &Runtime<Glint>| rt.find("row-marker").unwrap().1;
+        let box_y = |rt: &Runtime<Figaro>| rt.find("row-marker").unwrap().1;
         let from = box_y(&rt);
         rt.key(KeyEvent {
             key: Key::Down,
@@ -2300,7 +2494,7 @@ mod tests {
     fn a_menu_leads_to_a_prompt_and_back() {
         let mut rt = launcher();
         type_text(&mut rt, "claude.md");
-        let ctrl_k = |rt: &mut Runtime<Glint>| press(rt, Key::Command('k'), true);
+        let ctrl_k = |rt: &mut Runtime<Figaro>| press(rt, Key::Command('k'), true);
         ctrl_k(&mut rt);
         type_text(&mut rt, "rename");
         press(&mut rt, Key::Enter, false);
@@ -2324,13 +2518,13 @@ mod tests {
     fn copies_are_pinned_saved_and_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = launcher();
-        rt.state.shortcuts_file = Some(dir.path().join("glint.toml"));
+        rt.state.shortcuts_file = Some(dir.path().join("figaro.toml"));
         let (save, saved) = std::sync::mpsc::channel();
         rt.state.save_clips = Some(save);
         rt.update(|s, tx| s.run(Action::Show(Mode::Clipboard), tx));
         rt.update(|s, _| s.add_clip("one".into()));
         rt.update(|s, _| s.add_clip("two".into()));
-        let pick = |rt: &mut Runtime<Glint>, action: &str| {
+        let pick = |rt: &mut Runtime<Figaro>, action: &str| {
             press(rt, Key::Command('k'), true);
             type_text(rt, action);
             press(rt, Key::Enter, false);
@@ -2394,16 +2588,16 @@ mod tests {
     fn a_dragged_window_is_remembered_and_an_untouched_one_is_not() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("position.txt");
-        let mut glint = Glint {
+        let mut figaro = Figaro {
             position_file: Some(file.clone()),
             ..Default::default()
         };
-        glint.opened_at = Some((100, 200));
-        glint.keep_position(Some((100, 200)));
-        assert!(glint.dragged_to.is_none() && !file.exists());
-        glint.opened_at = Some((100, 200));
-        glint.keep_position(Some((-40, 300)));
-        assert_eq!(glint.dragged_to, Some((-40, 300)));
+        figaro.opened_at = Some((100, 200));
+        figaro.keep_position(Some((100, 200)));
+        assert!(figaro.dragged_to.is_none() && !file.exists());
+        figaro.opened_at = Some((100, 200));
+        figaro.keep_position(Some((-40, 300)));
+        assert_eq!(figaro.dragged_to, Some((-40, 300)));
         assert_eq!(
             parse_position(&std::fs::read_to_string(file).unwrap()),
             Some((-40, 300))
@@ -2443,7 +2637,7 @@ mod tests {
         rt.state.folder = Some(dir.path().to_path_buf());
         type_text(&mut rt, "window");
         let usual = rt.state.row().unwrap().clone();
-        let at = |s: &Glint, title: &str| {
+        let at = |s: &Figaro, title: &str| {
             let mut rows = s.sections.iter().flat_map(|x| &x.rows);
             rows.position(|r| r.title == title)
         };
@@ -2472,21 +2666,21 @@ mod tests {
     #[test]
     fn the_emoji_hotkey_goes_straight_there_and_back() {
         let mut rt = launcher();
-        rt.update(Glint::toggle_emoji);
+        rt.update(Figaro::toggle_emoji);
         assert!(rt.state.is_shown() && rt.state.mode == Mode::Emoji);
         press(&mut rt, Key::Command('k'), true);
         press(&mut rt, Key::Escape, false);
         assert!(rt.state.is_shown() && rt.state.mode == Mode::Emoji);
         press(&mut rt, Key::Escape, false);
         assert!(!rt.state.is_shown());
-        rt.update(Glint::toggle_emoji);
-        rt.update(Glint::toggle_emoji);
+        rt.update(Figaro::toggle_emoji);
+        rt.update(Figaro::toggle_emoji);
         assert!(!rt.state.is_shown());
 
         // From the launcher, going back leads to the launcher.
-        rt.update(Glint::toggle);
+        rt.update(Figaro::toggle);
         assert_eq!(rt.state.mode, Mode::Root);
-        rt.update(Glint::toggle_emoji);
+        rt.update(Figaro::toggle_emoji);
         press(&mut rt, Key::Escape, false);
         assert!(rt.state.is_shown() && rt.state.mode == Mode::Root);
     }
@@ -2494,7 +2688,7 @@ mod tests {
     #[test]
     fn the_strip_moves_by_emoji_and_by_line() {
         let mut rt = launcher();
-        rt.update(Glint::toggle_emoji);
+        rt.update(Figaro::toggle_emoji);
         assert!(rt.state.is_grid());
         let mut at = |key| {
             press(&mut rt, key, false);
@@ -2526,28 +2720,28 @@ mod tests {
         press(&mut rt, Key::Escape, false);
 
         // The launcher is whole again, and has room for its own emoji list.
-        rt.update(Glint::toggle);
-        rt.update(Glint::toggle_emoji);
+        rt.update(Figaro::toggle);
+        rt.update(Figaro::toggle_emoji);
         assert!(!rt.state.is_strip && rt.state.mode == Mode::Emoji);
     }
 
     #[test]
     fn a_conversation_outlives_the_emoji_hotkey() {
         let mut rt = launcher();
-        rt.update(Glint::toggle);
+        rt.update(Figaro::toggle);
         rt.update(|s, tx| s.go(Mode::Chat, tx));
         let chat = chat::Chat::start(&files::home(), "", Some("never asked"), |_| {});
         rt.state.chat = Some(chat.unwrap());
-        rt.update(Glint::toggle);
+        rt.update(Figaro::toggle);
         for _ in 0..2 {
-            rt.update(Glint::toggle_emoji);
+            rt.update(Figaro::toggle_emoji);
             assert_eq!(rt.state.mode, Mode::Emoji);
             press(&mut rt, Key::Escape, false);
             assert!(!rt.state.is_shown());
         }
-        rt.update(Glint::toggle);
+        rt.update(Figaro::toggle);
         assert!(rt.state.mode == Mode::Chat && rt.state.chat.is_some());
-        rt.update(Glint::toggle_emoji);
+        rt.update(Figaro::toggle_emoji);
         press(&mut rt, Key::Escape, false);
         assert!(rt.state.is_shown() && rt.state.mode == Mode::Chat);
     }
@@ -2555,7 +2749,7 @@ mod tests {
     #[test]
     fn picking_emoji_goes_on_with_the_same_list() {
         let mut rt = launcher();
-        rt.update(Glint::toggle_emoji);
+        rt.update(Figaro::toggle_emoji);
         type_text(&mut rt, "happy");
         for _ in 0..3 {
             press(&mut rt, Key::Right, false);
@@ -2587,7 +2781,7 @@ mod tests {
     #[test]
     fn keys_pressed_during_a_paste_are_not_lost() {
         let mut rt = launcher();
-        rt.update(Glint::toggle_emoji);
+        rt.update(Figaro::toggle_emoji);
         type_text(&mut rt, "fire");
         let meanwhile = clipboard::Meanwhile {
             enters: 2,
@@ -2637,14 +2831,14 @@ mod tests {
     fn setup_links_any_agent_and_goes_back_to_claude() {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = launcher();
-        rt.state.shortcuts_file = Some(dir.path().join("glint.toml"));
+        rt.state.shortcuts_file = Some(dir.path().join("figaro.toml"));
         rt.state.load_shortcuts();
         rt.update(|s, tx| s.go(Mode::Setup, tx));
         // Whatever this PC has.
         rt.state.sources.has_claude = true;
         rt.state.sources.has_codex = false;
         rt.state.search();
-        let tag = |s: &Glint, title: &str| {
+        let tag = |s: &Figaro, title: &str| {
             let mut rows = s.sections.iter().flat_map(|x| &x.rows);
             rows.find(|r| r.title == title).unwrap().tag.clone()
         };
@@ -2764,6 +2958,81 @@ mod tests {
         assert!(
             y > SEARCH_H && y < SHADOW + SEARCH_H + LIST_H,
             "the last row is in view, at {y}"
+        );
+    }
+
+    /// Presses and lets go of one key with `mods`, as the keyboard does.
+    fn strike(rt: &mut Runtime<Figaro>, key: PhysicalKeyCode, mods: Mods) {
+        for pressed in [true, false] {
+            rt.physical_input(PhysicalInput::Key {
+                key,
+                mods,
+                pressed,
+                repeat: false,
+                text: None,
+                consumed_mods: Mods::default(),
+            });
+            rt.frame(0.1);
+        }
+    }
+
+    #[test]
+    fn a_shortcut_is_changed_by_pressing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = launcher();
+        rt.state.shortcuts_file = Some(dir.path().join("figaro.toml"));
+        rt.state.load_shortcuts();
+        let keys = |s: &Figaro, hotkey| s.sources.keys(hotkey).map(Shortcut::to_string);
+        assert_eq!(keys(&rt.state, Hotkey::Open).unwrap(), "alt+space");
+        assert_eq!(rt.state.sources.taken(), None);
+
+        rt.update(|s, tx| s.go(Mode::Setup, tx));
+        type_text(&mut rt, "shortcut for figaro");
+        assert_eq!(rt.state.row().unwrap().tag, "Alt Space");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.mode, Mode::Keys(Hotkey::Open));
+
+        let ctrl = Mods {
+            cmd: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        // Neither is taken: one is typing, the other copies.
+        strike(&mut rt, PhysicalKeyCode::KeyK, Mods::default());
+        strike(&mut rt, PhysicalKeyCode::KeyC, ctrl);
+        assert_eq!(rt.state.mode, Mode::Keys(Hotkey::Open));
+        assert_eq!(
+            rt.state.notice.as_deref(),
+            Some("Apps need Ctrl C themselves")
+        );
+        // The emoji's own arrives as a shortcut.
+        rt.state.shown_at = Some(Instant::now());
+        rt.update(Figaro::toggle_emoji);
+        let notice = rt.state.notice.as_deref().unwrap();
+        assert!(notice.ends_with("is for emoji already"), "{notice}");
+
+        strike(&mut rt, PhysicalKeyCode::KeyK, ctrl);
+        assert_eq!(rt.state.mode, Mode::Setup);
+        assert_eq!(keys(&rt.state, Hotkey::Open).unwrap(), "ctrl+k");
+        rt.state.load_shortcuts();
+        assert_eq!(
+            keys(&rt.state, Hotkey::Open).unwrap(),
+            "ctrl+k",
+            "it's saved"
+        );
+
+        rt.update(|s, tx| s.dig(Mode::Keys(Hotkey::Open), tx));
+        press(&mut rt, Key::Down, false);
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(keys(&rt.state, Hotkey::Open).unwrap(), "alt+space");
+        assert_eq!(rt.state.sources.shortcuts.keys, shortcuts::Keys::default());
+
+        // Another app has it at the next start.
+        let backup = "alt+shift+space".parse().unwrap();
+        rt.state.sources.hotkeys[0] = Some((backup, None));
+        assert_eq!(
+            rt.state.sources.taken().unwrap(),
+            "Another app has Alt Space. Alt Shift Space opens Figaro"
         );
     }
 }

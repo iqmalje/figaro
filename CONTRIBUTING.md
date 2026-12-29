@@ -1,27 +1,27 @@
-# Contributing to Glint
+# Contributing to Figaro
 
-Glint is an early alpha, so the rules are short.
+Figaro is an early alpha, so the rules are short.
 
 ## Issues: open to everyone
 
-[Open an issue](https://github.com/iqmalje/glint/issues/new) for a bug, an idea or a question. Search the open ones first, and
+[Open an issue](https://github.com/iqmalje/figaro/issues/new) for a bug, an idea or a question. Search the open ones first, and
 add to one that fits instead of starting another.
 
 For a bug, please say:
 
 - what you did, what you expected, and what happened instead
-- your Windows version and how you installed Glint
+- your Windows version and how you installed Figaro
 - your graphics card, if it's about drawing, speed or battery
 
-A screenshot helps. Check it for anything private first: Glint shows your apps, files and clipboard.
+A screenshot helps. Check it for anything private first: Figaro shows your apps, files and clipboard.
 
 ## Pull requests: only from the maintainer, for now
 
 GitHub won't let anyone else open one. If you know how to fix something, describe the fix in an
-issue; that's just as welcome. You're free to fork Glint and change your copy, under the
+issue; that's just as welcome. You're free to fork Figaro and change your copy, under the
 [MIT license](LICENSE).
 
-This will be looked at again once Glint is past its alpha.
+This will be looked at again once Figaro is past its alpha.
 
 ## Rules for the code
 

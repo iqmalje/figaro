@@ -28,7 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
+use rune::Shortcut;
+
 use crate::clipboard::Content;
+use crate::keys::Hotkey;
 use crate::look::Look;
 use crate::rows::Mode;
 use crate::winget::NO_WINDOW;
@@ -103,6 +106,8 @@ pub enum Action {
     Unlearn(String),
     /// Has this command answer and design from now on, or else Claude.
     UseAgent(Option<String>),
+    /// Has these keys do this from any app.
+    UseKeys(Hotkey, Shortcut),
     /// Starts the launcher at sign-in, or stops that.
     Autostart(bool),
     /// Teaches the user's agents to customize the launcher.
@@ -128,7 +133,7 @@ impl Action {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Show(Mode::Confirm(_, action)) => action.label(),
-            Self::Show(Mode::Choose(_)) => "Choose",
+            Self::Show(Mode::Choose(_) | Mode::Keys(_)) => "Choose",
             Self::Wm(command, _) if command.starts_with("move") => "Move here",
             Self::Wm(command, _) if command.starts_with("focus") => "Go there",
             Self::Launch(_) | Self::Open(_) | Self::Web(_) | Self::Show(_) => "Open",
@@ -159,6 +164,7 @@ impl Action {
             Self::Surprise => "Go",
             Self::UndoLook => "Undo",
             Self::TeachAgents => "Teach",
+            Self::UseKeys(..) => "Use this",
             Self::UseAgent(_) => "Use this",
             Self::Autostart(true) => "Turn on",
             Self::Autostart(false) => "Turn off",
@@ -217,7 +223,7 @@ fn startup_link() -> Result<PathBuf> {
         CoTaskMemFree(Some(folder.as_ptr().cast()));
         path?
     };
-    Ok(Path::new(&path).join("Glint.lnk"))
+    Ok(Path::new(&path).join("Figaro.lnk"))
 }
 
 /// Whether the launcher starts at sign-in.
@@ -232,14 +238,14 @@ pub fn set_autostart(is_on: bool) -> Result<()> {
         return std::fs::remove_file(link).context("couldn't remove its shortcut");
     }
     let exe = std::env::current_exe()?;
-    let script = "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:GLINT_LINK); \
-        $link.TargetPath = $env:GLINT_EXE; \
-        $link.WorkingDirectory = Split-Path $env:GLINT_EXE; \
+    let script = "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:FIGARO_LINK); \
+        $link.TargetPath = $env:FIGARO_EXE; \
+        $link.WorkingDirectory = Split-Path $env:FIGARO_EXE; \
         $link.Save()";
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("GLINT_LINK", &link)
-        .env("GLINT_EXE", exe)
+        .env("FIGARO_LINK", &link)
+        .env("FIGARO_EXE", exe)
         .creation_flags(NO_WINDOW)
         .status()?;
     ensure!(
@@ -265,7 +271,7 @@ pub fn empty_bin() {
     });
 }
 
-/// Hands the memory Glint isn't using back to Windows, which gives it back as it's touched.
+/// Hands the memory Figaro isn't using back to Windows, which gives it back as it's touched.
 pub fn trim_memory() {
     // SAFETY: a process may always trim itself, and its own handle needs no closing.
     if let Err(e) = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) }.ok() {
