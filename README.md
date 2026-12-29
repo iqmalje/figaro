@@ -120,7 +120,7 @@ A linked agent answers questions in the launcher and designs its looks. The choi
 | Key | Does |
 | --- | --- |
 | <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>Space</kbd> | Open or close Glint |
-| <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>;</kbd> | Emoji, from any app |
+| <kbd>Alt</kbd> <kbd>;</kbd> | Emoji, from any app |
 | <kbd>↑</kbd> <kbd>↓</kbd> <kbd>Enter</kbd> | Pick |
 | <kbd>Ctrl</kbd> <kbd>Enter</kbd> | The other action, such as a new window |
 | <kbd>Ctrl</kbd> <kbd>K</kbd> | Everything else you can do with it |
