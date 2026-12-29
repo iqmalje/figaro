@@ -13,8 +13,8 @@ use anyhow::Result;
 use glimmer::BridgeEvent;
 use glimmer::icons::{self, Icons};
 use rune::{
-    Align, AppHandle, AppSpec, Color, Cx, DisplayTarget, El, Key, KeyEvent, OverlayPlacement,
-    Pixels, ScreenEdge, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text_input,
+    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx,
+    col, el, row, spacer, text_input,
 };
 
 use crate::actions::{self, Action};
@@ -29,7 +29,7 @@ use crate::rows::{Icon, Mode, Prompt, Row, Section, Sources, glyph, plain, secti
 use crate::shortcuts;
 use crate::style::{self, Backdrop, SHADOW, Style, glyph as icon_text, rgb};
 use crate::world::Rates;
-use crate::{agent, color, picture, processes, shader, winget};
+use crate::{agent, color, picture, place, processes, shader, winget};
 
 const SEARCH_H: f32 = 56.0;
 const LIST_H: f32 = 384.0;
@@ -40,6 +40,20 @@ pub const SIZE: (f32, f32) = (
     720.0 + 2.0 * SHADOW,
     SEARCH_H + LIST_H + FOOTER_H + 2.0 + 2.0 * SHADOW,
 );
+/// Emoji in a row of the strip.
+const STRIP_COLS: usize = 9;
+const STRIP_CELL: f32 = 40.0;
+const STRIP_PAD: f32 = 6.0;
+const STRIP_SEARCH_H: f32 = 42.0;
+/// Two rows of emoji.
+const STRIP_LIST_H: f32 = 2.0 * STRIP_CELL + 2.0 * STRIP_PAD;
+/// The emoji under a search field, in points.
+const STRIP_PANEL: (f32, f32) = (
+    STRIP_COLS as f32 * STRIP_CELL + 2.0 * STRIP_PAD,
+    STRIP_SEARCH_H + 1.0 + STRIP_LIST_H,
+);
+/// The window's size in points as the strip.
+const STRIP_SIZE: (f32, f32) = (STRIP_PANEL.0 + 2.0 * SHADOW, STRIP_PANEL.1 + 2.0 * SHADOW);
 /// Points from the top of the screen to the window.
 const TOP: f32 = 182.0;
 /// How old apps and files may get before opening the launcher refreshes them.
@@ -170,6 +184,8 @@ pub struct Glint {
     shown_at: Option<Instant>,
     /// Whether it opened on the emoji, so that going back from them closes it.
     is_emoji_only: bool,
+    /// Whether it's the small strip of emoji beside the text cursor, instead of the whole panel.
+    is_strip: bool,
     /// The query and row of the last picked emoji. The list stays as it is while picking goes on.
     last_emoji: Option<(String, Row)>,
     /// Whether the focus is away to paste emoji.
@@ -229,6 +245,7 @@ impl Default for Glint {
             recent_file: None,
             shown_at: None,
             is_emoji_only: false,
+            is_strip: false,
             last_emoji: None,
             is_pasting: false,
             to_paste: String::new(),
@@ -259,10 +276,10 @@ impl Glint {
         if self.chat.is_none() || self.mode != Mode::Chat {
             self.go(Mode::Root, tx);
         }
-        self.open();
+        self.open(false);
     }
 
-    /// Shows the emoji, or hides them.
+    /// Shows the emoji beside the text cursor, or in the launcher if it's open, or hides them.
     pub fn toggle_emoji(&mut self, tx: &mut Tx) {
         let is_shown = self.is_shown();
         if is_shown && self.mode == Mode::Emoji {
@@ -276,12 +293,16 @@ impl Glint {
         }
         self.is_emoji_only = !is_shown;
         if !is_shown {
-            self.open();
+            self.open(true);
         }
     }
 
-    /// Shows the launcher as it is.
-    fn open(&mut self) {
+    /// Shows the launcher as it is, as the strip if `is_strip`.
+    fn open(&mut self, is_strip: bool) {
+        if self.is_strip != is_strip {
+            self.is_strip = is_strip;
+            actions::resize(self.native.get(), if is_strip { STRIP_SIZE } else { SIZE });
+        }
         self.sources.has_claude = chat::is_installed();
         self.shown_at = Some(Instant::now());
         self.behind = clipboard::front();
@@ -298,16 +319,13 @@ impl Glint {
         if let Some(window) = &self.window {
             // Dragged mostly off the screen, or onto a monitor that's gone, it opens at the top again.
             match self.dragged_to.filter(|at| is_reachable(*at)) {
-                Some(at) => window.set_position(at),
-                None => {
-                    let edge = OverlayPlacement::Edge {
-                        edge: ScreenEdge::Top,
-                        margin: TOP,
-                        align: Align::Center,
-                        inset: 0.0,
-                    };
-                    window.place(DisplayTarget::UnderPointer, edge);
+                _ if is_strip => {
+                    let ((x, y), scale) = place::by_text(self.behind, STRIP_PANEL);
+                    let shadow = (SHADOW * scale).round() as i32;
+                    window.set_position((x - shadow, y - shadow));
                 }
+                Some(at) => window.set_position(at),
+                None => window.set_position(place::at_top(SIZE.0, TOP)),
             }
             // Not `open()`: it takes the focus with a fake Alt press, which AutoHotkey's Alt hotkeys
             // swallow. The update runs right after the window shows.
@@ -317,7 +335,8 @@ impl Glint {
             window.update(move |_, _| {
                 again.update(move |s, _| {
                     actions::focus(native);
-                    s.opened_at = actions::position(native);
+                    // The strip has its own place each time, so dragging it isn't remembered.
+                    s.opened_at = actions::position(native).filter(|_| !s.is_strip);
                 });
             });
         }
@@ -475,7 +494,7 @@ impl Glint {
     /// Shows how to get started, the first time the launcher runs.
     pub fn welcome(&mut self, tx: &mut Tx) {
         self.go(Mode::Setup, tx);
-        self.open();
+        self.open(false);
     }
 
     /// The look to draw.
@@ -803,7 +822,7 @@ impl Glint {
         }
         // The browser took the focus, which hid the launcher.
         if self.shown_at.is_none() {
-            self.open();
+            self.open(false);
         }
     }
 
@@ -1102,6 +1121,22 @@ impl Glint {
         }
     }
 
+    /// Picks the emoji below or above in the strip, stopping at the ends.
+    fn step_line(&mut self, is_down: bool, tx: &mut Tx) {
+        if is_down {
+            let last = self.count().saturating_sub(1);
+            self.picked = (self.picked + STRIP_COLS).min(last);
+        } else if self.picked >= STRIP_COLS {
+            self.picked -= STRIP_COLS;
+        }
+        self.reveal_picked(tx);
+    }
+
+    /// Whether emoji are laid out in the strip, and not a list such as a menu.
+    fn is_grid(&self) -> bool {
+        self.is_strip && self.mode == Mode::Emoji
+    }
+
     /// Scrolls the picked row into view.
     fn reveal_picked(&self, tx: &mut Tx) {
         if self.count() > 0 {
@@ -1111,6 +1146,23 @@ impl Glint {
 
     /// Handles keys before the search field does. Returns whether the key was used.
     fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.is_grid() && !ev.mods.shift {
+            match ev.key {
+                Key::Left => self.step(-1, tx),
+                Key::Right => self.step(1, tx),
+                Key::Up => self.step_line(false, tx),
+                Key::Down => self.step_line(true, tx),
+                // The strip is too small for it.
+                Key::Command(',') => {}
+                _ => return self.list_key(ev, tx),
+            }
+            return true;
+        }
+        self.list_key(ev, tx)
+    }
+
+    /// Does what `key` says, for a list.
+    fn list_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         match ev.key {
             Key::Down => self.step(1, tx),
             Key::Up => self.step(-1, tx),
@@ -1396,7 +1448,7 @@ impl Glint {
             match color::pick() {
                 Ok(Some(color)) => app.update(move |s, tx| {
                     s.go(Mode::Color(color), tx);
-                    s.open();
+                    s.open(false);
                 }),
                 Ok(None) => {}
                 Err(e) => tracing::warn!("couldn't pick a colour: {e:#}"),
@@ -1511,6 +1563,17 @@ pub fn app_spec() -> AppSpec<Glint> {
                 scene(s, Mode::Emoji, "")
             }),
             ("emoji-search", |s| scene(s, Mode::Emoji, "happy")),
+            // With `--size 444x207`.
+            ("strip", |s| {
+                scene(s, Mode::Emoji, "happy");
+                s.is_strip = true;
+            }),
+            ("strip-menu", |s| {
+                scene(s, Mode::Emoji, "happy");
+                let menu = s.sources.menu(&s.sections[0].rows[0].clone(), &s.mode);
+                (s.mode, s.is_strip) = (Mode::Menu(menu), true);
+                s.fill("");
+            }),
             ("color", |s| scene(s, Mode::Color(0xff8800), "")),
             ("programs", |s| {
                 scene(s, Mode::Programs, "");
@@ -1606,10 +1669,6 @@ fn view(s: &Glint, cx: &mut Cx<Glint>) -> El {
         cx.env().scale,
         cx.system_reduced_transparency(),
     );
-    let mut body = row().h(LIST_H).w_full().child(list(s, st));
-    if s.mode.has_preview() && s.row().is_some() {
-        body = body.child(preview(s, st));
-    }
     let content = col()
         .w_full()
         // Everything lands at once, and only the marker moves. Rune otherwise fades every change.
@@ -1617,10 +1676,21 @@ fn view(s: &Glint, cx: &mut Cx<Glint>) -> El {
         // Everything that isn't a row, button or the search text moves the window.
         .window_drag()
         .child(search_bar(s, st))
-        .child(st.separator())
-        .child(body)
-        .child(st.separator())
-        .child(footer(s, st));
+        .child(st.separator());
+    let content = if s.is_strip {
+        let is_grid = s.is_grid() && s.count() > 0;
+        let body = if is_grid { grid(s, st) } else { list(s, st) };
+        content.child(row().h(STRIP_LIST_H).w_full().child(body))
+    } else {
+        let mut body = row().h(LIST_H).w_full().child(list(s, st));
+        if s.mode.has_preview() && s.row().is_some() {
+            body = body.child(preview(s, st));
+        }
+        content
+            .child(body)
+            .child(st.separator())
+            .child(footer(s, st))
+    };
     col()
         .w_full()
         .h_full()
@@ -1628,10 +1698,48 @@ fn view(s: &Glint, cx: &mut Cx<Glint>) -> El {
         .child(st.panel(content, picture))
 }
 
+/// Every emoji found, in rows.
+fn grid(s: &Glint, st: &Style) -> El {
+    let mut grid = col()
+        .key("grid")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .padding(STRIP_PAD)
+        .scroll(ScrollSpec::default());
+    let all: Vec<_> = s
+        .sections
+        .iter()
+        .flat_map(|x| &x.rows)
+        .enumerate()
+        .collect();
+    for cells in all.chunks(STRIP_COLS) {
+        let cells = cells.iter().map(|(index, item)| {
+            let mut cell = pickable(item, *index, st)
+                .size(STRIP_CELL, STRIP_CELL)
+                .center();
+            if *index == s.picked {
+                cell = cell.child(st.sliding_marker());
+            }
+            match &item.icon {
+                Icon::Emoji(emoji) => cell.child(st.label(*emoji, 22.0, 400.0, st.ink)),
+                _ => cell,
+            }
+        });
+        grid = grid.child(row().children(cells));
+    }
+    grid
+}
+
 /// The search field, after the current folder or list's name.
 fn search_bar(s: &Glint, st: &Style) -> El {
     let (name, hint) = (s.mode.name(), s.mode.hint());
-    let field = text_input(&s.query, st.font(18.0, 400.0).lh(26.0))
+    let (font, line, glass) = if s.is_strip {
+        (15.0, 22.0, 14.0)
+    } else {
+        (18.0, 26.0, 16.0)
+    };
+    let field = text_input(&s.query, st.font(font, 400.0).lh(line))
         .key("query")
         .label("Search")
         .single_line()
@@ -1644,13 +1752,13 @@ fn search_bar(s: &Glint, st: &Style) -> El {
         .on_input_key(Glint::key)
         .on_input_change(Glint::typed);
     let mut bar = row()
-        .h(SEARCH_H)
+        .h(if s.is_strip { STRIP_SEARCH_H } else { SEARCH_H })
         .w_full()
-        .px(16.0)
+        .px(if s.is_strip { 14.0 } else { 16.0 })
         .gap(10.0)
         .items_center()
-        .child(icon_text(glyph::SEARCH, 16.0, st.dim));
-    if let Some(name) = name {
+        .child(icon_text(glyph::SEARCH, glass, st.dim));
+    if let Some(name) = name.filter(|_| !s.is_grid()) {
         bar = bar.child(
             row()
                 .key("crumb")
@@ -1664,7 +1772,15 @@ fn search_bar(s: &Glint, st: &Style) -> El {
                 .child(st.label(name, 12.0, 600.0, st.ink)),
         );
     }
-    bar.child(field)
+    bar = bar.child(field);
+    // There's no other place in the strip for the picked emoji's name, or news.
+    let title = || s.row().map(|row| &row.title);
+    if s.is_grid()
+        && let Some(text) = s.notice.as_ref().or_else(title)
+    {
+        bar = bar.child(st.label(text, 12.0, 400.0, st.dim).truncate().max_w(150.0));
+    }
+    bar
 }
 
 /// The answer, if any, and every section.
@@ -1784,18 +1900,12 @@ fn conversation(
     all.child(el().key("chat-end").h(1.0).w_full())
 }
 
-/// One row.
-fn line(s: &Glint, item: &Row, index: usize, st: &Style) -> El {
-    let picked_ink = st.picked_ink.filter(|_| index == s.picked);
-    let mut line = row()
+/// The empty place of a row, which carries out its action when clicked.
+fn pickable(item: &Row, index: usize, st: &Style) -> El {
+    row()
         .key(format!("row-{index}"))
         .role("button")
         .label(item.title.clone())
-        .h(st.row_h)
-        .w_full()
-        .px(10.0)
-        .gap(10.0)
-        .items_center()
         .radius(st.radius)
         .hover_fill(st.tint(0.06))
         .on_press_tx(move |s: &mut Glint, tx| {
@@ -1803,7 +1913,18 @@ fn line(s: &Glint, item: &Row, index: usize, st: &Style) -> El {
             if let Some(action) = s.row().map(|r| r.action.clone()) {
                 s.run(action, tx);
             }
-        });
+        })
+}
+
+/// One row.
+fn line(s: &Glint, item: &Row, index: usize, st: &Style) -> El {
+    let picked_ink = st.picked_ink.filter(|_| index == s.picked);
+    let mut line = pickable(item, index, st)
+        .h(st.row_h)
+        .w_full()
+        .px(10.0)
+        .gap(10.0)
+        .items_center();
     if index == s.picked {
         line = line.child(st.sliding_marker());
     }
@@ -2071,11 +2192,12 @@ mod tests {
 
     #[test]
     fn memory_is_only_given_back_while_it_stays_hidden() {
-        let mut glint = Glint::default();
-        glint.hide();
-        let first = glint.hidden_at;
-        assert!(glint.is_hidden_since(first));
-        glint.open();
+        let mut rt = launcher();
+        rt.state.hide();
+        let first = rt.state.hidden_at;
+        assert!(rt.state.is_hidden_since(first));
+        rt.state.open(false);
+        let glint = &mut rt.state;
         assert!(!glint.is_hidden_since(first), "it's open");
         thread::sleep(Duration::from_millis(1));
         glint.hide();
@@ -2370,6 +2492,46 @@ mod tests {
     }
 
     #[test]
+    fn the_strip_moves_by_emoji_and_by_line() {
+        let mut rt = launcher();
+        rt.update(Glint::toggle_emoji);
+        assert!(rt.state.is_grid());
+        let mut at = |key| {
+            press(&mut rt, key, false);
+            rt.state.picked
+        };
+        assert_eq!(at(Key::Right), 1);
+        assert_eq!(at(Key::Down), 1 + STRIP_COLS);
+        assert_eq!(at(Key::Left), STRIP_COLS);
+        assert_eq!(at(Key::Up), 0);
+        assert_eq!(at(Key::Up), 0, "it stops at the top");
+        let last = at(Key::Left);
+        assert_eq!(at(Key::Down), last, "and at the end");
+        assert_eq!(last + 1, rt.state.count());
+
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, y) = rt.find(&format!("row-{last}")).unwrap();
+        let bottom = SHADOW + STRIP_PANEL.1;
+        assert!(y > bottom - STRIP_LIST_H && y < bottom, "in view, at {y}");
+
+        // A menu is still a list, in the same window.
+        press(&mut rt, Key::Command('k'), true);
+        assert!(rt.state.is_strip && !rt.state.is_grid());
+        press(&mut rt, Key::Down, false);
+        assert_eq!(rt.state.picked, 1);
+        press(&mut rt, Key::Escape, false);
+        assert!(rt.state.is_grid());
+        press(&mut rt, Key::Escape, false);
+
+        // The launcher is whole again, and has room for its own emoji list.
+        rt.update(Glint::toggle);
+        rt.update(Glint::toggle_emoji);
+        assert!(!rt.state.is_strip && rt.state.mode == Mode::Emoji);
+    }
+
+    #[test]
     fn a_conversation_outlives_the_emoji_hotkey() {
         let mut rt = launcher();
         rt.update(Glint::toggle);
@@ -2396,7 +2558,7 @@ mod tests {
         rt.update(Glint::toggle_emoji);
         type_text(&mut rt, "happy");
         for _ in 0..3 {
-            press(&mut rt, Key::Down, false);
+            press(&mut rt, Key::Right, false);
         }
         let row = rt.state.row().unwrap().clone();
         for _ in 0..3 {
@@ -2410,7 +2572,7 @@ mod tests {
             panic!("{row:?}")
         };
         assert_eq!(rt.state.to_paste, emoji.repeat(3));
-        press(&mut rt, Key::Down, false);
+        press(&mut rt, Key::Right, false);
         press(&mut rt, Key::Enter, false);
         let habits = &rt.state.sources.emoji_habits;
         assert_eq!(habits.favorites(i64::MAX / 2).len(), 2);

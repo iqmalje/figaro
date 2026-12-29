@@ -18,6 +18,7 @@ mod files;
 mod habits;
 mod look;
 mod picture;
+mod place;
 mod processes;
 mod rows;
 mod search;
@@ -69,6 +70,8 @@ fn main() -> anyhow::Result<()> {
     let app = rune::App::new(ui::app_spec())
         .window_options(WindowOptions {
             visible: false,
+            // Otherwise it's at least 400 points high, and the emoji strip isn't.
+            min_size: Some((0.0, 0.0)),
             borderless: true,
             transparent: true,
             always_on_top: true,

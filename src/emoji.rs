@@ -22,7 +22,10 @@ static TAGS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
 ///
 /// When nothing matches, a typing mistake is allowed for, and then having only some of the words.
 pub fn find(query: &str, limit: usize, favorites: &[&str]) -> Vec<&'static Emoji> {
-    let all: Vec<_> = emojis::iter().collect();
+    // shortcut: Windows shows newer ones as empty boxes, raise this once its emoji font has them.
+    let all: Vec<_> = emojis::iter()
+        .filter(|e| e.unicode_version().major() < 17)
+        .collect();
     let mut hits = best(&all, limit, |e| {
         let is_favorite = favorites.contains(&e.as_str());
         Some(rank(query, e)? + if is_favorite { 50 } else { 0 })

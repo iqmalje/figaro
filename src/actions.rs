@@ -14,6 +14,7 @@ use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Startup,
@@ -22,7 +23,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
-    SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    WM_CLOSE,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -365,6 +367,23 @@ pub fn position(handle: u64) -> Option<(i32, i32)> {
     // SAFETY: this accepts any handle and fails on a closed window's.
     unsafe { GetWindowRect(HWND(handle as usize as *mut _), &mut rect) }.ok()?;
     Some((rect.left, rect.top))
+}
+
+/// Makes a window without a title bar `width` by `height` points big.
+///
+/// Rune's own resize leaves room for the title bar.
+pub fn resize(handle: u64, (width, height): (f32, f32)) {
+    let window = HWND(handle as usize as *mut _);
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: these accept any handle and fail on a closed window's.
+    let resized = unsafe {
+        let scale = GetDpiForWindow(window) as f32 / 96.0;
+        let px = |points: f32| (points * scale).round() as i32;
+        SetWindowPos(window, None, 0, 0, px(width), px(height), flags)
+    };
+    if let Err(e) = resized {
+        tracing::warn!("couldn't resize the window: {e}");
+    }
 }
 
 /// Whether a point, in pixels, is on a connected monitor.
