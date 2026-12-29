@@ -13,6 +13,7 @@ mod chat;
 mod clipboard;
 mod color;
 mod effects;
+mod emoji;
 mod files;
 mod habits;
 mod look;

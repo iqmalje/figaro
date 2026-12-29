@@ -10,6 +10,7 @@ use crate::apps::App;
 use crate::calc::Answer;
 use crate::clipboard::{Clip, Content};
 use crate::color;
+use crate::emoji;
 use crate::files::Entry;
 use crate::habits::{Fit, Habits};
 use crate::look::{Hex, Library, Look, Scene, Setting};
@@ -1279,20 +1280,10 @@ fn link(link: &Link) -> Row {
     plain(&link.name, &sub, glyph::LINK, action)
 }
 
-/// Emoji whose name or short code matches `query`, best first.
+/// Emoji matching `query`, best first.
 fn emoji(query: &str) -> Vec<Row> {
-    let all: Vec<_> = emojis::iter().collect();
-    let hits = best(&all, MAX_LISTED, |e| {
-        if query.is_empty() {
-            return Some(0);
-        }
-        let codes = e.shortcodes().map(|code| code.replace('_', " "));
-        codes
-            .chain([e.name().to_lowercase()])
-            .filter_map(|name| score(query, &name))
-            .max()
-    });
-    hits.into_iter()
+    emoji::find(query, MAX_LISTED)
+        .into_iter()
         .map(|e| {
             let text = Content::from(e.as_str());
             Row {
