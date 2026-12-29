@@ -21,7 +21,8 @@ try {
   if ($LASTEXITCODE) { throw 'the installer failed' }
 
   $setup = Get-Item "$output\glint-$version-setup.exe"
-  "$((Get-FileHash $setup).Hash.ToLower())  $($setup.Name)" | Out-File "$setup.sha256" -Encoding ascii
+  # `sha256sum` can't read Windows line endings.
+  [IO.File]::WriteAllText("$setup.sha256", "$((Get-FileHash $setup).Hash.ToLower())  $($setup.Name)`n")
   $setup.FullName
 } finally {
   $env:RUSTFLAGS = $null
