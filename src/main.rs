@@ -44,7 +44,7 @@ use rune::{AppHandle, WindowOptions, WindowsWindowOptions};
 use ui::Glint;
 
 /// Opens and closes the launcher.
-const HOTKEY: &str = "alt+shift+space";
+const HOTKEY: &str = "alt+space";
 /// Opens and closes the emoji, from any app.
 const EMOJI_HOTKEY: &str = "alt+semicolon";
 

@@ -538,7 +538,7 @@ impl Sources {
         let launcher = vec![
             plain(
                 "Start using Glint",
-                "Alt Shift Space opens it from anywhere",
+                "Alt Space opens it from anywhere",
                 glyph::SEARCH,
                 Action::Show(Mode::Root),
             ),
