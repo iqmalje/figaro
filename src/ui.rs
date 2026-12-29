@@ -613,9 +613,17 @@ impl Figaro {
         else {
             return false;
         };
+        let is_plain = !(mods.ctrl || mods.alt || mods.logo);
         if !pressed {
-            // Not before: a key still held would press the shortcut it just became.
-            return match self.held.take_if(|keys| keys.physical_key() == key) {
+            // Not before: a key still held would press the shortcut it just became. Of another app's
+            // shortcut, only the release gets here.
+            let keys = match self.held.take_if(|keys| keys.physical_key() == key) {
+                None if self.held.is_none() && !is_plain => {
+                    Shortcut::from_physical_key(key, mods).ok()
+                }
+                keys => keys,
+            };
+            return match keys {
                 Some(keys) => {
                     self.use_keys(hotkey, keys, tx);
                     true
@@ -624,7 +632,6 @@ impl Figaro {
             };
         }
         // Escape, Enter and the arrows still work by themselves.
-        let is_plain = !(mods.ctrl || mods.alt || mods.logo);
         let moves = [
             PhysicalKeyCode::Escape,
             PhysicalKeyCode::Enter,
@@ -2963,17 +2970,21 @@ mod tests {
 
     /// Presses and lets go of one key with `mods`, as the keyboard does.
     fn strike(rt: &mut Runtime<Figaro>, key: PhysicalKeyCode, mods: Mods) {
-        for pressed in [true, false] {
-            rt.physical_input(PhysicalInput::Key {
-                key,
-                mods,
-                pressed,
-                repeat: false,
-                text: None,
-                consumed_mods: Mods::default(),
-            });
-            rt.frame(0.1);
-        }
+        turn(rt, key, mods, true);
+        turn(rt, key, mods, false);
+    }
+
+    /// Presses a physical key, or lets go of it.
+    fn turn(rt: &mut Runtime<Figaro>, key: PhysicalKeyCode, mods: Mods, pressed: bool) {
+        rt.physical_input(PhysicalInput::Key {
+            key,
+            mods,
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.1);
     }
 
     #[test]
@@ -3008,10 +3019,28 @@ mod tests {
         // The emoji's own arrives as a shortcut.
         rt.state.shown_at = Some(Instant::now());
         rt.update(Figaro::toggle_emoji);
-        let notice = rt.state.notice.as_deref().unwrap();
+        let notice = rt.state.notice.clone().unwrap();
         assert!(notice.ends_with("is for emoji already"), "{notice}");
 
-        strike(&mut rt, PhysicalKeyCode::KeyK, ctrl);
+        // Of another app's shortcut, only the release arrives.
+        rt.state.notice = None;
+        let alt = Mods {
+            alt: true,
+            ..Default::default()
+        };
+        turn(&mut rt, PhysicalKeyCode::Semicolon, alt, false);
+        assert_eq!(rt.state.notice.as_deref(), Some(&*notice));
+
+        // Ctrl may go up first.
+        turn(&mut rt, PhysicalKeyCode::KeyK, ctrl, true);
+        turn(
+            &mut rt,
+            PhysicalKeyCode::ControlLeft,
+            Mods::default(),
+            false,
+        );
+        assert_eq!(rt.state.mode, Mode::Keys(Hotkey::Open));
+        turn(&mut rt, PhysicalKeyCode::KeyK, Mods::default(), false);
         assert_eq!(rt.state.mode, Mode::Setup);
         assert_eq!(keys(&rt.state, Hotkey::Open).unwrap(), "ctrl+k");
         rt.state.load_shortcuts();
