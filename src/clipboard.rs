@@ -20,14 +20,17 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_V,
+    HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, MOD_CONTROL, RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY,
+    VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetForegroundWindow, GetMessageW, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLIPBOARDUPDATE,
+    CreateWindowExW, GetForegroundWindow, GetMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_HOTKEY,
 };
 use windows::core::{PCWSTR, w};
+
+use crate::actions;
 
 /// Copies remembered.
 const MAX_CLIPS: usize = 200;
@@ -48,6 +51,9 @@ const SETTLE: Duration = Duration::from_millis(100);
 
 /// How long pasting waits for the copy to land and the other window to come back.
 const PASTE_WAIT: Duration = Duration::from_millis(1000);
+
+/// How long a window gets to take in a paste before the focus leaves it again.
+const PASTE_SETTLE: Duration = Duration::from_millis(40);
 
 /// Marks that password managers put on what they copy, asking not to be recorded.
 const PRIVATE_MARKS: [PCWSTR; 2] = [
@@ -356,41 +362,109 @@ pub fn copy_image(picture: Arc<Picture>) {
 /// are copied here; text is copied by the caller. Does nothing if either doesn't happen, so
 /// nothing is ever pasted into the wrong place.
 pub fn paste(window: u64, content: Content) {
+    thread::spawn(move || paste_now(window, &content));
+}
+
+/// Keys pressed while the focus was away for a paste.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Meanwhile {
+    /// How often Enter was.
+    pub enters: usize,
+    /// Whether Escape was.
+    pub is_closed: bool,
+}
+
+/// Like `paste`, but gives `window` the focus for it, and then `own` again. `done` gets the keys
+/// pressed in between, which `window` doesn't: Enter would send the message being written there.
+///
+/// shortcut: a letter typed in that moment does go to `window`, hold those back too if that comes up.
+pub fn paste_and_return(
+    window: u64,
+    own: u64,
+    content: Content,
+    done: impl FnOnce(Meanwhile) + Send + 'static,
+) {
     thread::spawn(move || {
-        if let Content::Image(picture) = &content
-            && let Err(e) = picture.copy()
-        {
-            return tracing::warn!("not pasted, couldn't copy the image: {e:#}");
-        }
-        let start = Instant::now();
-        // Writers may change line endings.
-        let has_landed = || match &content {
-            Content::Text(wanted) => Opened::new()
-                .and_then(|clipboard| text(&clipboard))
-                .is_some_and(|t| t.replace('\r', "") == wanted.replace('\r', "")),
-            Content::Image(_) => true,
-        };
-        while front() != window || !has_landed() {
-            if start.elapsed() > PASTE_WAIT {
-                return tracing::warn!("not pasted: the window or the clipboard changed");
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let up = KEYEVENTF_KEYUP;
-        let down = KEYBD_EVENT_FLAGS(0);
+        // Also with Ctrl: a press can fall between the Ctrl and the V sent by `paste_now`.
+        let plain = HOT_KEY_MODIFIERS(0);
         let keys = [
-            (VK_CONTROL, down),
-            (VK_V, down),
-            (VK_V, up),
-            (VK_CONTROL, up),
+            (1, plain, VK_RETURN),
+            (2, plain, VK_ESCAPE),
+            (3, MOD_CONTROL, VK_RETURN),
+            (4, MOD_CONTROL, VK_ESCAPE),
         ];
-        let inputs = keys.map(|(key, flags)| press(key, flags));
-        // SAFETY: the size is that of the inputs.
-        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-        if sent != inputs.len() as u32 {
-            tracing::warn!("not pasted: Windows blocked the key press");
+        for (id, modifiers, key) in keys {
+            // SAFETY: without a window, the presses come to this thread, which reads them below.
+            if let Err(e) = unsafe { RegisterHotKey(None, id, modifiers, key.0.into()) } {
+                tracing::warn!(
+                    "couldn't hold back key {:#x} with {modifiers:?}: {e}",
+                    key.0
+                );
+            }
         }
+        actions::focus(window);
+        paste_now(window, &content);
+        thread::sleep(PASTE_SETTLE);
+        actions::focus(own);
+        let start = Instant::now();
+        while front() != own && start.elapsed() < PASTE_WAIT {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut meanwhile = Meanwhile::default();
+        let mut message = MSG::default();
+        for (id, ..) in keys {
+            // SAFETY: it was registered on this thread, and fails if that didn't work.
+            let _ = unsafe { UnregisterHotKey(None, id) };
+        }
+        // SAFETY: `message` outlives the call.
+        while unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool()
+        {
+            // The key is in the upper half.
+            if message.lParam.0 >> 16 == VK_RETURN.0 as isize {
+                meanwhile.enters += 1;
+            } else {
+                meanwhile.is_closed = true;
+            }
+        }
+        done(meanwhile);
     });
+}
+
+/// Does what `paste` says, on this thread.
+fn paste_now(window: u64, content: &Content) {
+    if let Content::Image(picture) = content
+        && let Err(e) = picture.copy()
+    {
+        return tracing::warn!("not pasted, couldn't copy the image: {e:#}");
+    }
+    let start = Instant::now();
+    // Writers may change line endings.
+    let has_landed = || match content {
+        Content::Text(wanted) => Opened::new()
+            .and_then(|clipboard| text(&clipboard))
+            .is_some_and(|t| t.replace('\r', "") == wanted.replace('\r', "")),
+        Content::Image(_) => true,
+    };
+    while front() != window || !has_landed() {
+        if start.elapsed() > PASTE_WAIT {
+            return tracing::warn!("not pasted: the window or the clipboard changed");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let up = KEYEVENTF_KEYUP;
+    let down = KEYBD_EVENT_FLAGS(0);
+    let keys = [
+        (VK_CONTROL, down),
+        (VK_V, down),
+        (VK_V, up),
+        (VK_CONTROL, up),
+    ];
+    let inputs = keys.map(|(key, flags)| press(key, flags));
+    // SAFETY: the size is that of the inputs.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        tracing::warn!("not pasted: Windows blocked the key press");
+    }
 }
 
 /// One key going down or up.

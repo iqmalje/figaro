@@ -170,6 +170,12 @@ pub struct Glint {
     shown_at: Option<Instant>,
     /// Whether it opened on the emoji, so that going back from them closes it.
     is_emoji_only: bool,
+    /// The query and row of the last picked emoji. The list stays as it is while picking goes on.
+    last_emoji: Option<(String, Row)>,
+    /// Whether the focus is away to paste emoji.
+    is_pasting: bool,
+    /// Emoji picked while it is.
+    to_paste: String,
     /// When it was last hidden.
     hidden_at: Instant,
     /// Where the window opened, to tell whether it was dragged since.
@@ -223,6 +229,9 @@ impl Default for Glint {
             recent_file: None,
             shown_at: None,
             is_emoji_only: false,
+            last_emoji: None,
+            is_pasting: false,
+            to_paste: String::new(),
             hidden_at: Instant::now(),
             opened_at: None,
             dragged_to: None,
@@ -338,6 +347,7 @@ impl Glint {
     /// Hides the window, keeping it ready.
     fn hide(&mut self) {
         self.shown_at = None;
+        self.last_emoji = None;
         self.keep_position(actions::position(self.native.get()));
         if let Some(window) = &self.window {
             window.hide();
@@ -364,6 +374,9 @@ impl Glint {
     /// Follows the window's focus: a click elsewhere hides the launcher.
     pub fn on_focus(&mut self, focused: bool, _: &mut Tx) {
         tracing::debug!("focused: {focused}");
+        if self.is_pasting {
+            return;
+        }
         match self.shown_at {
             Some(at) if focused => tracing::info!("open after {:?}", at.elapsed()),
             Some(_) => self.hide(),
@@ -1019,6 +1032,11 @@ impl Glint {
 
     /// Rebuilds the list for the current query.
     fn search(&mut self) {
+        let is_same = |(query, _): &(String, Row)| *query == self.query.text;
+        if self.mode == Mode::Emoji && self.last_emoji.as_ref().is_some_and(is_same) {
+            return;
+        }
+        self.last_emoji = None;
         self.answer = (self.mode == Mode::Root)
             .then(|| calc::answer(&self.query.text, &jiff::Zoned::now(), self.rates.as_ref()))
             .flatten();
@@ -1132,6 +1150,11 @@ impl Glint {
 
     /// Carries out a row's action.
     fn run(&mut self, action: Action, tx: &mut Tx) {
+        if self.mode == Mode::Emoji
+            && let Action::Paste(Content::Text(text)) = &action
+        {
+            return self.pick_emoji(text, tx);
+        }
         self.remember(&action);
         self.learn();
         match action {
@@ -1295,6 +1318,64 @@ impl Glint {
             Action::Quit => tx.quit(),
         }
         self.hide();
+    }
+
+    /// Pastes an emoji and stays open for more.
+    fn pick_emoji(&mut self, emoji: &str, tx: &mut Tx) {
+        let pick = self.row().map(|row| (self.query.text.clone(), row.clone()));
+        // Many of one in a row are one habit.
+        if self.last_emoji != pick {
+            self.learn();
+            self.last_emoji = pick;
+        }
+        // Going back leads to where they're pasted.
+        self.is_emoji_only = true;
+        self.to_paste.push_str(emoji);
+        if !self.is_pasting {
+            self.paste_emoji(tx);
+        }
+    }
+
+    /// Pastes the emoji waiting for it, and then those picked meanwhile.
+    fn paste_emoji(&mut self, tx: &mut Tx) {
+        let Some(app) = self.window.clone() else {
+            return;
+        };
+        let text = std::mem::take(&mut self.to_paste);
+        self.is_pasting = true;
+        tx.copy(&*text);
+        let done = move |meanwhile: clipboard::Meanwhile| {
+            app.update(move |s, tx| s.pasted_emoji(meanwhile, tx));
+        };
+        let content = Content::from(text.as_str());
+        clipboard::paste_and_return(self.behind, self.native.get(), content, done);
+    }
+
+    /// Goes on once emoji were pasted and the focus is back. Each Enter was a pick too.
+    fn pasted_emoji(&mut self, meanwhile: clipboard::Meanwhile, tx: &mut Tx) {
+        self.is_pasting = false;
+        if let Some(Action::Paste(Content::Text(emoji))) = self.row().map(|row| &row.action) {
+            let again = emoji.repeat(meanwhile.enters);
+            self.to_paste.push_str(&again);
+        }
+        let is_in_front = clipboard::front() == self.native.get();
+        if self.is_shown() && is_in_front && !meanwhile.is_closed {
+            if !self.to_paste.is_empty() {
+                self.paste_emoji(tx);
+            }
+            return;
+        }
+        if self.is_shown() {
+            self.hide();
+        }
+        if is_in_front {
+            actions::focus(self.behind);
+        }
+        let rest = std::mem::take(&mut self.to_paste);
+        if !rest.is_empty() {
+            tx.copy(&*rest);
+            clipboard::paste(self.behind, rest.as_str().into());
+        }
     }
 
     /// Types `text` into the search field.
@@ -2307,6 +2388,57 @@ mod tests {
         rt.update(Glint::toggle_emoji);
         press(&mut rt, Key::Escape, false);
         assert!(rt.state.is_shown() && rt.state.mode == Mode::Chat);
+    }
+
+    #[test]
+    fn picking_emoji_goes_on_with_the_same_list() {
+        let mut rt = launcher();
+        rt.update(Glint::toggle_emoji);
+        type_text(&mut rt, "happy");
+        for _ in 0..3 {
+            press(&mut rt, Key::Down, false);
+        }
+        let row = rt.state.row().unwrap().clone();
+        for _ in 0..3 {
+            press(&mut rt, Key::Enter, false);
+            // As when the focus moves or a window opens.
+            rt.state.search();
+        }
+        assert!(rt.state.is_shown());
+        assert_eq!(rt.state.row(), Some(&row), "the list doesn't move");
+        let Icon::Emoji(emoji) = row.icon else {
+            panic!("{row:?}")
+        };
+        assert_eq!(rt.state.to_paste, emoji.repeat(3));
+        press(&mut rt, Key::Down, false);
+        press(&mut rt, Key::Enter, false);
+        let habits = &rt.state.sources.emoji_habits;
+        assert_eq!(habits.favorites(i64::MAX / 2).len(), 2);
+
+        // Another search has the latest picks first.
+        type_text(&mut rt, " ");
+        assert_eq!(rt.state.sections[0].title, "Your picks");
+        press(&mut rt, Key::Escape, false);
+        assert!(!rt.state.is_shown());
+    }
+
+    #[test]
+    fn keys_pressed_during_a_paste_are_not_lost() {
+        let mut rt = launcher();
+        rt.update(Glint::toggle_emoji);
+        type_text(&mut rt, "fire");
+        let meanwhile = clipboard::Meanwhile {
+            enters: 2,
+            is_closed: false,
+        };
+        rt.state.is_pasting = true;
+        rt.update(|s, tx| s.on_focus(false, tx));
+        assert!(rt.state.is_shown(), "the focus comes back");
+        // The test's window is never in front.
+        rt.state.native.set(clipboard::front());
+        rt.update(|s, tx| s.pasted_emoji(meanwhile, tx));
+        assert!(rt.state.is_shown() && !rt.state.is_pasting);
+        assert_eq!(rt.state.to_paste, "🔥🔥");
     }
 
     #[test]
