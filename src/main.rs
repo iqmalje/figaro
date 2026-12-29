@@ -133,6 +133,8 @@ fn main() -> anyhow::Result<()> {
         glint.native = native;
         glint.glazewm = Some(commands);
         glint.save_clips = Some(save_clips);
+        // It starts hidden.
+        glint.rest();
         if let Some(folder) = folder {
             glint.folder = Some(folder.clone());
             glint.sources.habits =

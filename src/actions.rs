@@ -11,7 +11,9 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOLDERID_Startup,
@@ -259,6 +261,14 @@ pub fn empty_bin() {
             tracing::info!("the Recycle Bin wasn't emptied: {e}");
         }
     });
+}
+
+/// Hands the memory Glint isn't using back to Windows, which gives it back as it's touched.
+pub fn trim_memory() {
+    // SAFETY: a process may always trim itself, and its own handle needs no closing.
+    if let Err(e) = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) }.ok() {
+        tracing::debug!("memory wasn't trimmed: {e}");
+    }
 }
 
 /// Asks a window to close.

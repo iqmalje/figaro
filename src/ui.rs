@@ -48,6 +48,9 @@ const STALE: Duration = Duration::from_secs(30);
 const FOLLOW: Duration = Duration::from_secs(1);
 /// How long the launcher takes to leave the screen before a colour is picked from it.
 const VANISH: Duration = Duration::from_millis(150);
+/// How long Glint stays hidden before it gives memory back. The next opening takes about a frame
+/// longer, so not while it's in use.
+const REST: Duration = Duration::from_secs(60);
 /// Launched apps remembered.
 const MAX_RECENT: usize = 50;
 
@@ -165,6 +168,8 @@ pub struct Glint {
     /// Where launched apps are remembered, if anywhere.
     pub recent_file: Option<PathBuf>,
     shown_at: Option<Instant>,
+    /// When it was last hidden.
+    hidden_at: Instant,
     /// Where the window opened, to tell whether it was dragged since.
     opened_at: Option<(i32, i32)>,
     /// Where it was last dragged to, in pixels.
@@ -215,6 +220,7 @@ impl Default for Glint {
             refreshed: Instant::now(),
             recent_file: None,
             shown_at: None,
+            hidden_at: Instant::now(),
             opened_at: None,
             dragged_to: None,
             position_file: None,
@@ -283,6 +289,27 @@ impl Glint {
         }
     }
 
+    /// Gives memory back once Glint has been hidden for `REST`.
+    pub fn rest(&mut self) {
+        self.hidden_at = Instant::now();
+        let (Some(window), hidden_at) = (self.window.clone(), self.hidden_at) else {
+            return;
+        };
+        thread::spawn(move || {
+            thread::sleep(REST);
+            window.update(move |s, _| {
+                if s.is_hidden_since(hidden_at) {
+                    actions::trim_memory();
+                }
+            });
+        });
+    }
+
+    /// Whether it's hidden, and hasn't been open since `at`.
+    fn is_hidden_since(&self, at: Instant) -> bool {
+        !self.is_shown() && self.hidden_at == at
+    }
+
     /// Hides the window, keeping it ready.
     fn hide(&mut self) {
         self.shown_at = None;
@@ -290,6 +317,7 @@ impl Glint {
         if let Some(window) = &self.window {
             window.hide();
         }
+        self.rest();
     }
 
     /// Remembers where the window is as it hides, if it was dragged there.
@@ -1907,6 +1935,20 @@ mod tests {
         press(&mut rt, Key::Up, false);
         press(&mut rt, Key::Up, false);
         assert_eq!(rt.state.row().unwrap().title, "Search the web");
+    }
+
+    #[test]
+    fn memory_is_only_given_back_while_it_stays_hidden() {
+        let mut glint = Glint::default();
+        glint.hide();
+        let first = glint.hidden_at;
+        assert!(glint.is_hidden_since(first));
+        glint.open();
+        assert!(!glint.is_hidden_since(first), "it's open");
+        thread::sleep(Duration::from_millis(1));
+        glint.hide();
+        assert!(!glint.is_hidden_since(first), "it was open in between");
+        assert!(glint.is_hidden_since(glint.hidden_at));
     }
 
     #[test]
