@@ -45,6 +45,8 @@ use ui::Glint;
 
 /// Opens and closes the launcher.
 const HOTKEY: &str = "alt+shift+space";
+/// Opens and closes the emoji, from any app.
+const EMOJI_HOTKEY: &str = "alt+shift+semicolon";
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -77,6 +79,7 @@ fn main() -> anyhow::Result<()> {
         .windows_window(WindowsWindowOptions::default().tool_window(true))
         .keep_running()
         .global_shortcut(HOTKEY, Glint::toggle)
+        .global_shortcut(EMOJI_HOTKEY, Glint::toggle_emoji)
         .on_focus(Glint::on_focus);
     let native = Rc::new(Cell::new(0));
     let created = native.clone();

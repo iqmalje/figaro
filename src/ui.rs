@@ -168,6 +168,8 @@ pub struct Glint {
     /// Where launched apps are remembered, if anywhere.
     pub recent_file: Option<PathBuf>,
     shown_at: Option<Instant>,
+    /// Whether it opened on the emoji, so that going back from them closes it.
+    is_emoji_only: bool,
     /// When it was last hidden.
     hidden_at: Instant,
     /// Where the window opened, to tell whether it was dragged since.
@@ -220,6 +222,7 @@ impl Default for Glint {
             refreshed: Instant::now(),
             recent_file: None,
             shown_at: None,
+            is_emoji_only: false,
             hidden_at: Instant::now(),
             opened_at: None,
             dragged_to: None,
@@ -239,11 +242,33 @@ impl Glint {
         if self.shown_at.is_some() {
             return self.hide();
         }
+        self.is_emoji_only = false;
         // A conversation is still there when the launcher comes back.
+        if self.chat.is_some() {
+            self.surface(true, tx);
+        }
         if self.chat.is_none() || self.mode != Mode::Chat {
             self.go(Mode::Root, tx);
         }
         self.open();
+    }
+
+    /// Shows the emoji, or hides them.
+    pub fn toggle_emoji(&mut self, tx: &mut Tx) {
+        let is_shown = self.is_shown();
+        if is_shown && self.mode == Mode::Emoji {
+            return self.hide();
+        }
+        if self.chat.is_some() {
+            self.surface(true, tx);
+            self.dig(Mode::Emoji, tx);
+        } else {
+            self.go(Mode::Emoji, tx);
+        }
+        self.is_emoji_only = !is_shown;
+        if !is_shown {
+            self.open();
+        }
     }
 
     /// Shows the launcher as it is.
@@ -961,6 +986,9 @@ impl Glint {
 
     /// Goes back from a menu, up a folder, back to the search, or out.
     fn back(&mut self, tx: &mut Tx) {
+        if self.is_emoji_only && self.mode == Mode::Emoji {
+            return self.hide();
+        }
         if self.surface(false, tx) {
             return;
         }
@@ -2236,6 +2264,49 @@ mod tests {
         press(&mut rt, Key::Enter, false);
         assert_eq!(rt.state.mode, Mode::Root);
         assert_eq!(rt.state.row(), Some(&usual));
+    }
+
+    #[test]
+    fn the_emoji_hotkey_goes_straight_there_and_back() {
+        let mut rt = launcher();
+        rt.update(Glint::toggle_emoji);
+        assert!(rt.state.is_shown() && rt.state.mode == Mode::Emoji);
+        press(&mut rt, Key::Command('k'), true);
+        press(&mut rt, Key::Escape, false);
+        assert!(rt.state.is_shown() && rt.state.mode == Mode::Emoji);
+        press(&mut rt, Key::Escape, false);
+        assert!(!rt.state.is_shown());
+        rt.update(Glint::toggle_emoji);
+        rt.update(Glint::toggle_emoji);
+        assert!(!rt.state.is_shown());
+
+        // From the launcher, going back leads to the launcher.
+        rt.update(Glint::toggle);
+        assert_eq!(rt.state.mode, Mode::Root);
+        rt.update(Glint::toggle_emoji);
+        press(&mut rt, Key::Escape, false);
+        assert!(rt.state.is_shown() && rt.state.mode == Mode::Root);
+    }
+
+    #[test]
+    fn a_conversation_outlives_the_emoji_hotkey() {
+        let mut rt = launcher();
+        rt.update(Glint::toggle);
+        rt.update(|s, tx| s.go(Mode::Chat, tx));
+        let chat = chat::Chat::start(&files::home(), "", Some("never asked"), |_| {});
+        rt.state.chat = Some(chat.unwrap());
+        rt.update(Glint::toggle);
+        for _ in 0..2 {
+            rt.update(Glint::toggle_emoji);
+            assert_eq!(rt.state.mode, Mode::Emoji);
+            press(&mut rt, Key::Escape, false);
+            assert!(!rt.state.is_shown());
+        }
+        rt.update(Glint::toggle);
+        assert!(rt.state.mode == Mode::Chat && rt.state.chat.is_some());
+        rt.update(Glint::toggle_emoji);
+        press(&mut rt, Key::Escape, false);
+        assert!(rt.state.is_shown() && rt.state.mode == Mode::Chat);
     }
 
     #[test]
