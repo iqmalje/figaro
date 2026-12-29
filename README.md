@@ -134,18 +134,49 @@ Neither is needed. Glint is a whole launcher without them.
 - **Glimmer** is Glint's sibling, a workspace display and tray icon for GlazeWM. Same look, separate
   app.
 
-## Build it
+## Get it
 
-> [!NOTE]
-> Glint is built with some of Glimmer's code, which isn't published yet. `Cargo.toml` points at a
-> local copy, so for now Glint only builds on a PC that has one.
+> [!WARNING]
+> This is an **alpha**. It works, but expect rough edges, and updates are manual for now.
+
+Download `glint-…-setup.exe` from [Releases](https://github.com/iqmalje/glint/releases) and run it.
+It installs just for you, without administrator rights, and needs 64-bit Windows 11.
+
+Windows may say it doesn't recognize the app, because the installer isn't signed yet. The release page
+has its checksum, if you want to be sure of your download.
+
+Uninstall it like any other app. Your looks, snippets and history stay in `~\.glzr\glint` until you
+delete that folder.
+
+<details>
+<summary>Build it yourself</summary>
 
 ```powershell
 cargo build --release
 ```
 
-Put `target\release\glint.exe` in `~\.glzr\glint\`, where everything Glint remembers lives, and run
-it. Setup takes it from there, including starting at sign-in.
+`installer\build.ps1` builds the installer too. It needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+
+</details>
+
+## Where it's going
+
+**macOS and Linux** are a goal for later. Rune, the toolkit Glint is drawn with, already runs on both, so
+the launcher's window, search, calculator, learning and looks should mostly carry over. These have to be
+written again for each system:
+
+- finding and starting apps, and their icons
+- clipboard history, which Windows encrypts for you today
+- switching windows, stopping programs, picking colors and starting at sign-in
+- installing apps, which goes through `winget`
+- the hotkey on Linux, where some desktops don't let apps listen for one
+
+There's no date for it yet.
+
+## Taking part
+
+Found a bug or have an idea? [Open an issue](https://github.com/iqmalje/glint/issues); everyone's welcome.
+Pull requests are only open to the maintainer for now. [CONTRIBUTING.md](CONTRIBUTING.md) has the details.
 
 <div align="center">
 <br>

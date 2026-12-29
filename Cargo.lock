@@ -1190,7 +1190,7 @@ dependencies = [
 [[package]]
 name = "glimmer"
 version = "0.1.0"
-source = "git+file:///C:/Users/iqmal/Documents/glimmer?rev=d6cf52ce8d3a9858c06d5a4f5b86d03c2111ed5c#d6cf52ce8d3a9858c06d5a4f5b86d03c2111ed5c"
+source = "git+https://github.com/iqmalje/glimmer?rev=b6a85c4a23314f11b3f0d9106c3399009b0f2fe5#b6a85c4a23314f11b3f0d9106c3399009b0f2fe5"
 dependencies = [
  "anyhow",
  "rune",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "glint"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "arboard",
