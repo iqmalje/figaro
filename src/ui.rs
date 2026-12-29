@@ -1191,6 +1191,7 @@ impl Glint {
             Action::Unlearn(id) => {
                 self.surface(true, tx);
                 self.sources.habits.forget(&id);
+                self.sources.emoji_habits.forget(&id);
                 self.save_habits();
                 return self.search();
             }
@@ -1297,6 +1298,18 @@ impl Glint {
     /// Learns that the picked row was wanted for what's typed.
     fn learn(&mut self) {
         let query = self.query.text.trim().to_lowercase();
+        let now = jiff::Timestamp::now().as_second();
+        if self.mode == Mode::Emoji {
+            if let Some(id) = self.row().and_then(Row::id) {
+                let habits = &mut self.sources.emoji_habits;
+                habits.learn("", &id, now);
+                if !query.is_empty() {
+                    habits.learn(&query, &id, now);
+                }
+                self.save_habits();
+            }
+            return;
+        }
         // A command to run or a sum says nothing about what else to find.
         if self.mode != Mode::Root
             || query.is_empty()
@@ -1306,7 +1319,6 @@ impl Glint {
             return;
         }
         if let Some(id) = self.row().and_then(Row::id) {
-            let now = jiff::Timestamp::now().as_second();
             self.sources.habits.learn(&query, &id, now);
             self.save_habits();
         }
@@ -1314,10 +1326,14 @@ impl Glint {
 
     /// Writes what was learned, if it's kept.
     fn save_habits(&self) {
-        if let Some(folder) = &self.folder
-            && let Err(e) = self.sources.habits.save(&folder.join(habits::FILE))
-        {
-            tracing::warn!("couldn't save habits: {e:#}");
+        let Some(folder) = &self.folder else { return };
+        for (habits, file) in [
+            (&self.sources.habits, habits::FILE),
+            (&self.sources.emoji_habits, habits::EMOJI_FILE),
+        ] {
+            if let Err(e) = habits.save(&folder.join(file)) {
+                tracing::warn!("couldn't save {file}: {e:#}");
+            }
         }
     }
 
@@ -1378,7 +1394,14 @@ pub fn app_spec() -> AppSpec<Glint> {
                 scene(s, Mode::Files(files::home().join(r"Documents\glimmer")), "")
             }),
             ("windows", |s| scene(s, Mode::Windows, "")),
-            ("emoji", |s| scene(s, Mode::Emoji, "fire")),
+            ("emoji", |s| {
+                for emoji in ["👍", "😂", "🔥"] {
+                    let id = format!("emoji:{emoji}");
+                    s.sources.emoji_habits.learn("", &id, 0);
+                }
+                scene(s, Mode::Emoji, "")
+            }),
+            ("emoji-search", |s| scene(s, Mode::Emoji, "happy")),
             ("color", |s| scene(s, Mode::Color(0xff8800), "")),
             ("programs", |s| {
                 scene(s, Mode::Programs, "");
@@ -2213,6 +2236,36 @@ mod tests {
         press(&mut rt, Key::Enter, false);
         assert_eq!(rt.state.mode, Mode::Root);
         assert_eq!(rt.state.row(), Some(&usual));
+    }
+
+    #[test]
+    fn a_picked_emoji_leads_the_list_until_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = launcher();
+        rt.state.folder = Some(dir.path().to_path_buf());
+        rt.state.sources.habits.learn("happy", "app:a", 0);
+        let main = rt.state.sources.habits.clone();
+        rt.update(|s, tx| s.go(Mode::Emoji, tx));
+        type_text(&mut rt, "happy");
+        press(&mut rt, Key::Down, false);
+        let wanted = rt.state.row().unwrap().icon.clone();
+        // Pasting would type into whatever is in front.
+        rt.state.learn();
+        assert_eq!(rt.state.sources.habits, main, "the main search is apart");
+
+        // After a restart, too, with nothing typed.
+        let mut rt = launcher();
+        rt.state.folder = Some(dir.path().to_path_buf());
+        rt.state.sources.emoji_habits =
+            habits::Habits::load(&dir.path().join(habits::EMOJI_FILE)).unwrap();
+        rt.update(|s, tx| s.go(Mode::Emoji, tx));
+        assert_eq!(rt.state.sections[0].title, "Your picks");
+        assert_eq!(rt.state.row().unwrap().icon, wanted);
+        press(&mut rt, Key::Command('k'), true);
+        type_text(&mut rt, "stop putting");
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.mode, Mode::Emoji);
+        assert_ne!(rt.state.sections[0].title, "Your picks");
     }
 
     #[test]

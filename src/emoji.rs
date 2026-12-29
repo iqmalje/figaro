@@ -18,19 +18,32 @@ static TAGS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
 });
 
 /// Up to `limit` emoji matching the lowercase `query`, best first, or the first ones if it's empty.
+/// `favorites` go before others that match as well.
 ///
-/// A typing mistake is only allowed for when nothing matches without one.
-pub fn find(query: &str, limit: usize) -> Vec<&'static Emoji> {
+/// When nothing matches, a typing mistake is allowed for, and then having only some of the words.
+pub fn find(query: &str, limit: usize, favorites: &[&str]) -> Vec<&'static Emoji> {
     let all: Vec<_> = emojis::iter().collect();
-    let hits = best(&all, limit, |e| rank(query, e));
-    let hits = if hits.is_empty() {
-        best(&all, limit, |e| {
+    let mut hits = best(&all, limit, |e| {
+        let is_favorite = favorites.contains(&e.as_str());
+        Some(rank(query, e)? + if is_favorite { 50 } else { 0 })
+    });
+    if hits.is_empty() {
+        hits = best(&all, limit, |e| {
             tags(e).filter_map(|tag| loose(query, tag)).max()
-        })
-    } else {
-        hits
-    };
+        });
+    }
+    if hits.is_empty() {
+        hits = best(&all, limit, |e| {
+            let ranks = query.split_whitespace().filter_map(|word| rank(word, e));
+            ranks.reduce(|sum, rank| sum + rank)
+        });
+    }
     hits.into_iter().copied().collect()
+}
+
+/// Whether `emoji` matches all of `query`.
+pub fn is_match(query: &str, emoji: &Emoji) -> bool {
+    rank(query, emoji).is_some()
 }
 
 /// Scores `emoji` for `query` on the scale of `score`, or `None` if it doesn't match.
@@ -52,8 +65,8 @@ fn rank(query: &str, emoji: &Emoji) -> Option<i32> {
             .any(|tag| tag.starts_with(word))
     };
     let meaning = if tags(emoji).any(|tag| tag == query) {
-        // Those with the query in their name too come first, and stay below a whole name.
-        Some(900 + name.unwrap_or_default().min(800) / 10)
+        // Those with the query in their name too come first. Even a favorite stays below a whole name.
+        Some(900 + name.unwrap_or_default().min(800) / 20)
     } else if names.iter().flat_map(|n| n.split(' ')).any(|w| w == query) {
         Some(900)
     } else {
@@ -74,7 +87,10 @@ mod tests {
 
     /// The emoji found for `query`, best first.
     fn found(query: &str) -> Vec<&'static str> {
-        find(query, 40).into_iter().map(Emoji::as_str).collect()
+        find(query, 40, &[])
+            .into_iter()
+            .map(Emoji::as_str)
+            .collect()
     }
 
     #[test]
@@ -85,6 +101,7 @@ mod tests {
             ("sad", "😢"),
             ("happy face", "😀"),
             ("hapyp", "😀"),
+            ("happy birthday", "🎂"),
         ] {
             assert!(found(query).contains(&emoji), "{query}: {:?}", found(query));
         }
@@ -101,6 +118,14 @@ mod tests {
         ] {
             assert_eq!(found(query).first(), Some(&emoji), "{query}");
         }
+    }
+
+    #[test]
+    fn favorites_lead_but_never_a_whole_name() {
+        let first = |query| find(query, 1, &["😂", "🚒"])[0].as_str();
+        assert_eq!(first("happy"), "😂");
+        assert_eq!(first("fire"), "🔥");
+        assert_eq!(first("sad"), found("sad")[0]);
     }
 
     #[test]

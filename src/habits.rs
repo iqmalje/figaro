@@ -14,6 +14,8 @@ use crate::store;
 
 /// Where habits are kept, in Glint's folder.
 pub const FILE: &str = "habits";
+/// Where the ones for emoji are, apart, so that a search for one doesn't weaken a search for the other.
+pub const EMOJI_FILE: &str = "emoji-habits";
 /// The most habits kept. The weakest go first.
 const MAX: usize = 1000;
 /// Habits passed over until they're below this are forgotten.
@@ -59,7 +61,7 @@ impl Habit {
 }
 
 /// Everything learned.
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Habits(Vec<Habit>);
 
 impl Habits {
@@ -109,6 +111,16 @@ impl Habits {
         self.0.retain(|habit| habit.id != id);
     }
 
+    /// What was picked with nothing typed, the likeliest first, then the latest.
+    pub fn favorites(&self, now: i64) -> Vec<&str> {
+        let mut habits: Vec<_> = self.0.iter().filter(|h| h.query.is_empty()).collect();
+        habits.sort_by(|a, b| {
+            let by_strength = b.strength(now).total_cmp(&a.strength(now));
+            by_strength.then(b.last.cmp(&a.last))
+        });
+        habits.into_iter().map(|h| h.id.as_str()).collect()
+    }
+
     /// Whether `id` was ever learned.
     pub fn knows(&self, id: &str) -> bool {
         self.0.iter().any(|habit| habit.id == id)
@@ -134,6 +146,10 @@ impl Habits {
 
 /// How alike two queries are, as a share of 1, if at all.
 fn closeness(query: &str, learned: &str) -> Option<(Fit, f32)> {
+    // Picking with nothing typed passes over nothing.
+    if query.is_empty() || learned.is_empty() {
+        return None;
+    }
     if query == learned {
         return Some((Fit::Same, 1.0));
     }
@@ -192,6 +208,18 @@ mod tests {
         }
         habits.learn("roblox", "studio", later);
         assert_eq!(top(&habits, "roblox", later), Some("player"));
+    }
+
+    #[test]
+    fn favorites_are_the_often_and_lately_picked() {
+        let mut habits = Habits::default();
+        for (id, now) in [("a", 0), ("a", 0), ("a", 0), ("b", 0), ("c", 1)] {
+            habits.learn("", id, now);
+        }
+        habits.learn("typed", "e", 0);
+        assert_eq!(habits.favorites(1), ["a", "c", "b"]);
+        habits.learn("", "d", 30 * DAY);
+        assert_eq!(habits.favorites(30 * DAY)[..2], ["d", "a"]);
     }
 
     #[test]

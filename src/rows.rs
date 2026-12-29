@@ -29,6 +29,8 @@ const MAX_HITS: usize = 5;
 const SEARCH: &str = "https://www.google.com/search?q=";
 /// Apps shown before anything is typed.
 const RECENT: usize = 4;
+/// The most picked emoji shown before the rest.
+const EMOJI_PICKS: usize = 8;
 
 /// Scores a lowercase query against a lowercase name.
 type Matcher = fn(&str, &str) -> Option<i32>;
@@ -226,6 +228,7 @@ impl Row {
     pub fn id(&self) -> Option<String> {
         let (kind, name) = match (&self.icon, &self.action) {
             (Icon::App(id), _) => ("app", id.as_str()),
+            (Icon::Emoji(emoji), _) => ("emoji", *emoji),
             (_, Action::Browse(path) | Action::Open(path)) if self.title != "Browse files" => {
                 ("file", path.to_str()?)
             }
@@ -271,6 +274,8 @@ pub struct Sources {
     pub searched: String,
     /// What the user picks for what they type.
     pub habits: Habits,
+    /// The same for emoji. What's picked with nothing typed is every pick.
+    pub emoji_habits: Habits,
     /// The look in use.
     pub look: Look,
     /// Whether there's a look to go back to.
@@ -295,7 +300,7 @@ impl Sources {
             Mode::Windows => self.windows(&lower),
             Mode::Clipboard => self.clipboard(&lower),
             Mode::Snippets => vec![section("", self.snippets(&lower, usize::MAX))],
-            Mode::Emoji => vec![section("", emoji(&lower))],
+            Mode::Emoji => self.emoji(&lower),
             Mode::Color(color) => vec![section("Copy as", colors(*color))],
             Mode::Programs => vec![section("Largest first", self.programs(&lower))],
             Mode::Install => self.install(query),
@@ -431,6 +436,40 @@ impl Sources {
                     fit != Fit::Beyond || loose(lower, &row.title.to_lowercase()).is_some();
                 is_meant.then_some(row)
             })
+    }
+
+    /// Emoji for `query`, after the user's own picks.
+    fn emoji(&self, query: &str) -> Vec<Section> {
+        let now = jiff::Timestamp::now().as_second();
+        let get = |id: &str| emojis::get(id.strip_prefix("emoji:")?);
+        let favorites: Vec<_> = self
+            .emoji_habits
+            .favorites(now)
+            .into_iter()
+            .filter_map(get)
+            .collect();
+        let names: Vec<_> = favorites.iter().map(|e| e.as_str()).collect();
+        let mut others = emoji::find(query, MAX_LISTED, &names);
+        let mut picks = if query.is_empty() {
+            favorites
+        } else {
+            self.emoji_habits
+                .picks(query, now)
+                .into_iter()
+                .filter_map(|(id, fit)| Some((get(id)?, fit)))
+                // A longer query may be about something else.
+                .filter(|(emoji, fit)| *fit != Fit::Beyond || emoji::is_match(query, emoji))
+                .map(|(emoji, _)| emoji)
+                .collect()
+        };
+        picks.truncate(EMOJI_PICKS);
+        others.retain(|emoji| !picks.contains(emoji));
+        let rows = |emoji: Vec<_>| emoji.into_iter().map(emoji_row).collect();
+        let title = if picks.is_empty() { "" } else { "All emoji" };
+        vec![
+            section("Your picks", rows(picks)),
+            section(title, rows(others)),
+        ]
     }
 
     /// Getting started: how the launcher behaves, and an agent for who has one.
@@ -795,7 +834,10 @@ impl Sources {
             let find = Action::FindInstalled(row.title.clone());
             menu.push(plain("Uninstall…", "", glyph::DELETE, find));
         }
-        if let Some(id) = row.id().filter(|id| self.habits.knows(id)) {
+        if let Some(id) = row
+            .id()
+            .filter(|id| self.habits.knows(id) || self.emoji_habits.knows(id))
+        {
             menu.push(item(glyph::QUIT, Action::Unlearn(id)));
         }
         menu
@@ -1280,19 +1322,14 @@ fn link(link: &Link) -> Row {
     plain(&link.name, &sub, glyph::LINK, action)
 }
 
-/// Emoji matching `query`, best first.
-fn emoji(query: &str) -> Vec<Row> {
-    emoji::find(query, MAX_LISTED)
-        .into_iter()
-        .map(|e| {
-            let text = Content::from(e.as_str());
-            Row {
-                icon: Icon::Emoji(e.as_str()),
-                other: Some(Action::Copy(text.clone())),
-                ..plain(e.name(), "", glyph::EMOJI, Action::Paste(text))
-            }
-        })
-        .collect()
+/// A row that pastes `emoji`.
+fn emoji_row(emoji: &'static emojis::Emoji) -> Row {
+    let text = Content::from(emoji.as_str());
+    Row {
+        icon: Icon::Emoji(emoji.as_str()),
+        other: Some(Action::Copy(text.clone())),
+        ..plain(emoji.name(), "", glyph::EMOJI, Action::Paste(text))
+    }
 }
 
 /// Ways to write a colour.
@@ -1771,6 +1808,31 @@ pub mod tests {
         assert_eq!(found("fire"), Icon::Emoji("🔥"));
         assert_eq!(found("thumbs up"), Icon::Emoji("👍"));
         assert_eq!(found("tada"), Icon::Emoji("🎉"));
+    }
+
+    #[test]
+    fn picked_emoji_come_first_the_next_time() {
+        let mut sources = Sources::default();
+        let now = jiff::Timestamp::now().as_second();
+        for (query, emoji) in [("happy", "😂"), ("", "😂"), ("", "👍")] {
+            let id = format!("emoji:{emoji}");
+            sources.emoji_habits.learn(query, &id, now);
+        }
+        let shown = |query| -> Vec<(String, Vec<Icon>)> {
+            let sections = sources.sections(&Mode::Emoji, query, None);
+            let icons = |s: Section| (s.title, s.rows.into_iter().map(|r| r.icon).collect());
+            sections.into_iter().map(icons).collect()
+        };
+        for query in ["happy", "hap", "hapyp", "happy face"] {
+            let found = shown(query);
+            assert_eq!(found[0], ("Your picks".into(), vec![Icon::Emoji("😂")]));
+            assert!(!found[1].1.contains(&Icon::Emoji("😂")), "{query}");
+        }
+        let birthday = shown("happy birthday");
+        assert_eq!(birthday[0].0, "", "that's something else");
+        assert_eq!(shown("")[0].1.len(), 2);
+        // Used for something else, but it means this too.
+        assert_eq!(shown("lol")[0].1[0], Icon::Emoji("😂"));
     }
 
     #[test]

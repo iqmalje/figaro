@@ -138,11 +138,14 @@ fn main() -> anyhow::Result<()> {
         glint.rest();
         if let Some(folder) = folder {
             glint.folder = Some(folder.clone());
-            glint.sources.habits =
-                habits::Habits::load(&folder.join(habits::FILE)).unwrap_or_else(|e| {
-                    tracing::warn!("couldn't read habits: {e:#}");
+            let learned = |file: &str| {
+                habits::Habits::load(&folder.join(file)).unwrap_or_else(|e| {
+                    tracing::warn!("couldn't read {file}: {e:#}");
                     Default::default()
-                });
+                })
+            };
+            glint.sources.habits = learned(habits::FILE);
+            glint.sources.emoji_habits = learned(habits::EMOJI_FILE);
             glint.load_look();
             // There's nothing to go back to yet.
             glint.sources.has_older_look = false;

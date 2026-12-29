@@ -39,6 +39,7 @@ Searched `roblox` and scrolled down to the one you wanted? Next time it's first.
 
 The idea is borrowed from [zoxide](https://github.com/ajeetdsouza/zoxide): what you pick often and
 lately wins. Passing over an old favorite weakens it, so Glint keeps up when your habits change.
+Emoji learn the same way, and `happy` finds 😀 without knowing it's called *grinning face*.
 It all stays on your PC, encrypted for your Windows account.
 
 ## 🎨 Make it yours
