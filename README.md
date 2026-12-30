@@ -140,7 +140,7 @@ Neither is needed. Figaro is a whole launcher without them.
 
 - **[GlazeWM](https://github.com/glzr-io/glazewm)** adds your workspaces: switch between them, move
   windows, and see which app is where.
-- **Glimmer** is Figaro's sibling, a workspace display and tray icon for GlazeWM. Same look, separate
+- **[Glimmer](https://github.com/iqmalje/glimmer)** is Figaro's sibling, a workspace display and tray icon for GlazeWM. Same look, separate
   app.
 
 ## Get it
